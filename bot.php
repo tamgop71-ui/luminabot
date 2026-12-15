@@ -16,7 +16,7 @@ if ($path === '/health' || $path === '/ping') {
 $rawInput = (string)file_get_contents('php://input');
 if ($rawInput === '') {
     http_response_code(200);
-    exit('LUMINA Bot v7 (Shop + Custom Order + 30m Queue Broadcast) is running.');
+    exit('LUMINA Bot v8 (Shop + Auto-Ref + Nudge + 30m Queue Broadcast) is running.');
 }
 
 $data = json_decode($rawInput, true);
@@ -37,7 +37,7 @@ if (VK_SECRET_KEY !== '' && (($data['secret'] ?? '') !== VK_SECRET_KEY)) {
 }
 
 // ==========================================================
-// КЛАВИАТУРЫ И КАРТОЧКИ МАГАЗИНА
+// КЛАВИАТУРЫ И КАРТОЧКИ МАГАЗИНА И КАБИНЕТА МЕДИА
 // ==========================================================
 
 function getCatalogKeyboard(): string {
@@ -60,10 +60,23 @@ function getCatalogKeyboard(): string {
 }
 
 function getServiceKeyboard(string $serviceKey): string {
-    $btnLabel = ($serviceKey === 'media') ? '🎬 Подать заявку в медиа' : '✅ Оформить заказ';
+    if ($serviceKey === 'media') {
+        return makeInlineKeyboard([
+            [
+                ['label' => '🔗 Получить мою реф-ссылку', 'payload' => ['act' => 'partner_cabinet'], 'color' => 'positive'],
+            ],
+            [
+                ['label' => '🎬 Подать заявку в медиа', 'payload' => ['act' => 'order_start', 'key' => 'media'], 'color' => 'primary'],
+            ],
+            [
+                ['label' => '⬅️ Назад к услугам', 'payload' => ['act' => 'catalog'], 'color' => 'secondary'],
+            ],
+        ]);
+    }
+
     return makeInlineKeyboard([
         [
-            ['label' => $btnLabel, 'payload' => ['act' => 'order_start', 'key' => $serviceKey], 'color' => 'positive'],
+            ['label' => '✅ Оформить заказ', 'payload' => ['act' => 'order_start', 'key' => $serviceKey], 'color' => 'positive'],
         ],
         [
             ['label' => '⬅️ Назад к услугам', 'payload' => ['act' => 'catalog'], 'color' => 'secondary'],
@@ -88,6 +101,65 @@ function getReferralKeyboard(string $serviceKey): string {
     ]);
 }
 
+function showPartnerCabinet(int $userId, ?int $cmid = null): void {
+    $db = loadDb();
+    $partner = findPartnerByVkId($userId, $db);
+
+    if (!is_array($partner)) {
+        $text = "✦ ── КАБИНЕТ МЕДИА-ПАРТНЁРА ── ✦\n\n"
+              . "Получите персональную реф-ссылку вида:\n"
+              . "https://vk.me/club" . VK_GROUP_ID . "?ref=ваш_ник\n\n"
+              . "Как это работает:\n"
+              . "• Клиент переходит по вашей ссылке — бот автоматически закрепляет его за вами.\n"
+              . "• После закрытия каждого заказа вам автоматически начисляется +" . DEFAULT_PARTNER_REWARD_RUB . " руб. и +1 балл.\n"
+              . "• За 3 балла можно бесплатно заказать настройку форума, роли или стиль!";
+
+        $kb = makeInlineKeyboard([
+            [
+                ['label' => '🔗 Создать мою реф-ссылку', 'payload' => ['act' => 'partner_create'], 'color' => 'positive'],
+            ],
+            [
+                ['label' => '🛒 Вернуться в магазин', 'payload' => ['act' => 'catalog'], 'color' => 'secondary'],
+            ],
+        ]);
+
+        if ($cmid !== null && $cmid > 0 && editMessage($userId, $cmid, $text, $kb)) {
+            return;
+        }
+        sendNewMessage($userId, $text, $kb);
+        return;
+    }
+
+    $code = (string)$partner['code'];
+    $link = buildPartnerRefUrl($code);
+    $freePoints = (int)($partner['free_points'] ?? 0);
+    $freeReady  = intdiv($freePoints, 3);
+    $freeNext   = 3 - ($freePoints % 3);
+
+    $text = "✦ ── КАБИНЕТ МЕДИА • {$code} ── ✦\n\n"
+          . "🔗 Ваша реф-ссылка:\n{$link}\n\n"
+          . "📊 Статистика:\n"
+          . "• Переходов по ссылке: " . (int)($partner['clicks'] ?? 0) . "\n"
+          . "• Оформлено заказов: " . (int)($partner['orders_total'] ?? 0) . "\n"
+          . "• Закрытых заказов: " . (int)($partner['orders_done'] ?? 0) . "\n\n"
+          . "💰 Баланс: " . (int)($partner['balance_rub'] ?? 0) . " руб. (ставка: " . (int)($partner['reward_rub'] ?? DEFAULT_PARTNER_REWARD_RUB) . " руб./заказ)\n"
+          . "🎁 Баллы на бесплатную услугу: {$freePoints} (доступно бесплатных услуг: {$freeReady}, до следующей: {$freeNext})";
+
+    $kb = makeInlineKeyboard([
+        [
+            ['label' => '🎬 Подать заявку в медиа', 'payload' => ['act' => 'order_start', 'key' => 'media'], 'color' => 'primary'],
+        ],
+        [
+            ['label' => '🛒 Вернуться в магазин', 'payload' => ['act' => 'catalog'], 'color' => 'secondary'],
+        ],
+    ]);
+
+    if ($cmid !== null && $cmid > 0 && editMessage($userId, $cmid, $text, $kb)) {
+        return;
+    }
+    sendNewMessage($userId, $text, $kb);
+}
+
 function buildStaffOrderText(array $order): string {
     $statusMap = [
         'new'         => '🆕 Новая заявка',
@@ -108,7 +180,14 @@ function buildStaffOrderText(array $order): string {
         $lines[] = "📝 Описание заказа:\n{$order['custom_description']}";
     }
 
-    $lines[] = "📢 Откуда узнал / кто привёл: {$order['referral']}";
+    $lines[] = "📢 Источник / реферал: {$order['referral']}";
+    if (!empty($order['ref_partner_code'])) {
+        $lines[] = "🔗 Закреплённый медиа-партнёр: {$order['ref_partner_code']}";
+    }
+    if (!empty($order['partner_reward_note'])) {
+        $lines[] = "💸 Бонус партнёру: {$order['partner_reward_note']}";
+    }
+
     $lines[] = "🕒 Создан: " . date('d.m.Y H:i', (int)$order['created_at']);
 
     if (!empty($order['worker_id'])) {
@@ -148,7 +227,12 @@ function buildStaffOrderKeyboard(array $order): string {
 }
 
 function showCatalogUi(int $peerId, ?int $cmid = null): void {
-    $text = "✦ ── МАГАЗИН УСЛУГ LUMINA ── ✦\n\n"
+    recordShopVisit($peerId);
+
+    $boundRef = getBoundUserRefCode($peerId);
+    $refBanner = ($boundRef !== '') ? "\n🔗 Вы перешли по приглашению партнёра: {$boundRef}\n" : "";
+
+    $text = "✦ ── МАГАЗИН УСЛУГ LUMINA ── ✦{$refBanner}\n"
           . "Выберите нужную категорию кнопкой ниже или нажмите «✍️ Описать свой заказ», если у вас индивидуальная задача:";
 
     if ($cmid !== null && $cmid > 0 && editMessage($peerId, $cmid, $text, getCatalogKeyboard())) {
@@ -167,33 +251,61 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
 
     $srv = $services[$serviceKey];
     $userName = getVkUserName($userId);
-    $refClean = trim($referral) !== '' ? trim($referral) : 'Не указано';
     $descClean = trim($customDesc);
+    $dbSnap = loadDb();
+
+    // Проверяем автоматическую привязку по ?ref= или совпадение введённого кода с зарегистрированным партнёром
+    $partnerCode = getBoundUserRefCode($userId, $dbSnap);
+    if ($partnerCode === '' && $referral !== '' && $referral !== 'Не указано') {
+        $maybeCode = sanitizeRefCode($referral);
+        if ($maybeCode !== '' && isset($dbSnap['partners'][$maybeCode])) {
+            $partnerCode = $maybeCode;
+        }
+    }
+
+    if ($partnerCode !== '') {
+        $pInfo = $dbSnap['partners'][$partnerCode] ?? null;
+        $pOwner = (is_array($pInfo) && !empty($pInfo['owner_vk_id']))
+            ? " ([id{$pInfo['owner_vk_id']}|" . ($pInfo['owner_name'] ?: $partnerCode) . "])"
+            : "";
+        $refClean = "🔗 Реф-ссылка: {$partnerCode}{$pOwner}";
+    } else {
+        $refClean = trim($referral) !== '' ? trim($referral) : 'Не указано';
+    }
 
     $order = null;
-    updateDb(function (array &$db) use ($userId, $userName, $serviceKey, $srv, $refClean, $descClean, &$order): void {
+    updateDb(function (array &$db) use ($userId, $userName, $serviceKey, $srv, $refClean, $descClean, $partnerCode, &$order): void {
         $oid = (int)($db['next_order_id'] ?? 1);
         $db['next_order_id'] = $oid + 1;
         $order = [
-            'id'                 => $oid,
-            'user_id'            => $userId,
-            'user_name'          => $userName,
-            'service_key'        => $serviceKey,
-            'service_title'      => $srv['title'],
-            'service_emoji'      => $srv['emoji'],
-            'custom_description' => $descClean,
-            'referral'           => $refClean,
-            'status'             => 'new',
-            'created_at'         => time(),
-            'worker_id'          => 0,
-            'worker_name'        => '',
-            'finished_at'        => 0,
-            'staff_peer_id'      => 0,
-            'staff_cmid'         => 0,
+            'id'                  => $oid,
+            'user_id'             => $userId,
+            'user_name'           => $userName,
+            'service_key'         => $serviceKey,
+            'service_title'       => $srv['title'],
+            'service_emoji'       => $srv['emoji'],
+            'custom_description'  => $descClean,
+            'referral'            => $refClean,
+            'ref_partner_code'    => $partnerCode,
+            'partner_reward_note' => '',
+            'status'              => 'new',
+            'created_at'          => time(),
+            'worker_id'           => 0,
+            'worker_name'         => '',
+            'finished_at'         => 0,
+            'staff_peer_id'       => 0,
+            'staff_cmid'          => 0,
         ];
         $db['orders'][(string)$oid] = $order;
         unset($db['sessions'][(string)$userId]);
+
+        if ($partnerCode !== '' && isset($db['partners'][$partnerCode])) {
+            $db['partners'][$partnerCode]['orders_total'] = (int)($db['partners'][$partnerCode]['orders_total'] ?? 0) + 1;
+        }
     });
+
+    // Отмечаем в воронке, что клиент оставил заявку — авто-дожим срабатывать не будет
+    markShopOrdered($userId);
 
     $staffPeerId = getTargetOrderChatPeerId();
     $staffText   = buildStaffOrderText($order);
@@ -219,7 +331,7 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
     $descLine = ($descClean !== '') ? "\n📝 Ваш заказ: {$descClean}" : "";
     $clientText = "✅ Заявка #{$order['id']} успешно отправлена!\n\n"
                 . "📦 Услуга: {$srv['emoji']} {$srv['title']}{$descLine}\n"
-                . "📢 Откуда узнали: {$refClean}\n\n"
+                . "📢 Источник: {$refClean}\n\n"
                 . "Мы уже передали вашу заявку команде LUMINA — скоро свяжемся с вами и уведомим здесь, как только возьмём её в работу!";
 
     $clientKb = makeInlineKeyboard([
@@ -258,8 +370,41 @@ if ($data['type'] === 'message_event') {
         exit('ok');
     }
 
+    if ($act === 'partner_cabinet') {
+        answerCallbackEvent($eventId, $userId, $peerId);
+        clearUserSession($userId);
+        showPartnerCabinet($userId, $cmid);
+        exit('ok');
+    }
+
+    if ($act === 'partner_create') {
+        answerCallbackEvent($eventId, $userId, $peerId);
+        setUserSession($userId, [
+            'step'    => 'wait_partner_code',
+            'ui_cmid' => $cmid,
+        ]);
+        $text = "🔗 Создание персональной реф-ссылки\n"
+              . "━━━━━━━━━━━━━━━━━━\n"
+              . "Введите желаемый ник или код на латинице (от 2 до 24 символов, без пробелов — например: ivan_crmp):\n\n"
+              . "После ввода вы сразу получите готовую ссылку вида https://vk.me/club" . VK_GROUP_ID . "?ref=ваш_ник";
+        $kb = makeInlineKeyboard([
+            [['label' => '⬅️ Отмена', 'payload' => ['act' => 'partner_cabinet'], 'color' => 'negative']],
+        ]);
+        if (!editMessage($peerId, $cmid, $text, $kb)) {
+            $sent = sendNewMessage($peerId, $text, $kb);
+            if (!empty($sent['cmid'])) {
+                setUserSession($userId, [
+                    'step'    => 'wait_partner_code',
+                    'ui_cmid' => (int)$sent['cmid'],
+                ]);
+            }
+        }
+        exit('ok');
+    }
+
     if ($act === 'custom_order') {
         answerCallbackEvent($eventId, $userId, $peerId);
+        recordShopVisit($userId, 'Индивидуальный заказ');
         setUserSession($userId, [
             'step'        => 'wait_custom_desc',
             'service_key' => 'custom',
@@ -292,7 +437,11 @@ if ($data['type'] === 'message_event') {
             exit('ok');
         }
         $srv = $services[$key];
-        $cta = ($key === 'media') ? 'Нажмите «🎬 Подать заявку в медиа», чтобы оставить заявку:' : 'Нажмите «✅ Оформить заказ», чтобы оставить заявку:';
+        recordShopVisit($userId, (string)$srv['title']);
+
+        $cta = ($key === 'media')
+            ? 'Получите свою реф-ссылку в 1 клик или оставьте заявку в команду медиа:'
+            : 'Нажмите «✅ Оформить заказ», чтобы оставить заявку:';
         $text = "✦ ── {$srv['emoji']} {$srv['title']} ── ✦\n\n"
               . "{$srv['description']}\n\n"
               . $cta;
@@ -303,14 +452,25 @@ if ($data['type'] === 'message_event') {
     }
 
     if ($act === 'order_start') {
-        answerCallbackEvent($eventId, $userId, $peerId);
         $key = (string)($payload['key'] ?? '');
         $services = SHOP_SERVICES;
         if (!isset($services[$key])) {
+            answerCallbackEvent($eventId, $userId, $peerId);
             showCatalogUi($peerId, $cmid);
             exit('ok');
         }
         $srv = $services[$key];
+        recordShopVisit($userId, (string)$srv['title']);
+
+        // Если клиент уже пришёл по ?ref= — не мучаем его вопросом «кто привёл», оформляем сразу!
+        $boundCode = getBoundUserRefCode($userId);
+        if ($boundCode !== '' && $key !== 'media') {
+            answerCallbackEvent($eventId, $userId, $peerId, "Заявка оформлена (партнёр: {$boundCode})!");
+            finalizeAndSubmitOrder($userId, $key, $boundCode, $cmid, '');
+            exit('ok');
+        }
+
+        answerCallbackEvent($eventId, $userId, $peerId);
         setUserSession($userId, [
             'step'        => 'wait_referral',
             'service_key' => $key,
@@ -411,6 +571,21 @@ if ($data['type'] === 'message_event') {
             answerCallbackEvent($eventId, $userId, $peerId, "Заказ #{$oid} завершён!");
 
             if (is_array($updated)) {
+                // Автоматически начисляем бонус медиа-партнёру, если клиент был закреплён за реф-ссылкой
+                $pCode = (string)($updated['ref_partner_code'] ?? '');
+                if ($pCode !== '') {
+                    $rw = rewardPartnerForCompletedOrder($pCode, $updated);
+                    if (is_array($rw)) {
+                        $note = "+{$rw['reward_rub']} руб. и +1 балл (баланс: {$rw['partner']['balance_rub']} руб.)";
+                        $updated['partner_reward_note'] = $note;
+                        updateDb(function (array &$st) use ($oid, $note): void {
+                            if (isset($st['orders'][(string)$oid])) {
+                                $st['orders'][(string)$oid]['partner_reward_note'] = $note;
+                            }
+                        });
+                    }
+                }
+
                 editMessage($peerId, $cmid, buildStaffOrderText($updated), buildStaffOrderKeyboard($updated));
 
                 $reviewKb = makeInlineKeyboard([
@@ -487,7 +662,7 @@ if ($peerId <= 0) {
     exit('ok');
 }
 
-// 4.1. Системные события беседы (приглашение / исключение самого бота)
+// 4.1. Системные события беседы
 if (!empty($msg['action']['type'])) {
     $actType = (string)$msg['action']['type'];
     $actMemberId = (int)($msg['action']['member_id'] ?? 0);
@@ -506,6 +681,14 @@ if (!empty($msg['action']['type'])) {
 
 if ($fromId <= 0) {
     exit('ok');
+}
+
+// 4.1.5. Автоматическое считывание реф-параметра (?ref=...) из VK Callback API при переходе в ЛС
+$incomingRef = trim((string)($msg['ref'] ?? ''));
+$incomingRefSource = trim((string)($msg['ref_source'] ?? ''));
+$justBoundRef = null;
+if ($peerId < 2000000000 && $incomingRef !== '') {
+    $justBoundRef = bindUserReferralCode($fromId, $incomingRef, $incomingRefSource);
 }
 
 if ($peerId > 2000000000) {
@@ -536,7 +719,7 @@ if (preg_match('/^[!\/\.]id$/iu', $cleanText)) {
 }
 
 // 4.3. Команды управления (для владельцев бота)
-if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|статус|status|рассылка|broadcast|интервал|interval|чат|chat|чаты|chats|триггеры|triggers|триггер|trigger|кд|cd|текст|text|превью|preview|тихийчас|quiet|антиспам|antispam|заказы|orders|рефералы|refs|помощь|help)(?:\s+(.*))?$/isu', $cleanText, $m)) {
+if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|статус|status|рассылка|broadcast|интервал|interval|чат|chat|чаты|chats|триггеры|triggers|триггер|trigger|кд|cd|текст|text|превью|preview|тихийчас|quiet|антиспам|antispam|заказы|orders|рефералы|refs|дожим|nudge|партнеры|partners|партнер|partner|помощь|help)(?:\s+(.*))?$/isu', $cleanText, $m)) {
     $cmd  = mb_strtolower($m[1]);
     $args = trim((string)($m[2] ?? ''));
 
@@ -561,19 +744,18 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
                 $peerId,
                 "⚙️ Команды управления ботом LUMINA:\n"
                 . "━━━━━━━━━━━━━━━━━━\n"
-                . "📢 Рассылка (очередь каждые 30 мин: Услуги ↔ Набор медиа):\n"
-                . "• !рассылка all [текст] — отправить во ВСЕ чаты (свой текст или текущий пост)\n"
-                . "• !рассылка сейчас / услуги / медиа — внеочередной запуск\n"
-                . "• !рассылка вкл / выкл | !интервал [мин]\n"
-                . "• !текст [новый / сброс] — изменить пост №1 (услуги)\n"
-                . "• !текст медиа [новый / сброс] — изменить пост №2 (набор медиа)\n"
-                . "• !превью | !превью медиа — посмотреть оба поста\n"
-                . "• !тихийчас 23-08 (или выкл) | !антиспам вкл/выкл\n"
-                . "• !чат вкл/выкл | !чаты | !триггеры | !триггер +/- | !кд [сек]\n\n"
-                . "🛒 Заявки и аналитика:\n"
-                . "• /id — ID беседы | /setchat — привязать беседу заявок\n"
-                . "• !заказы — последние заявки | !рефералы — статистика источников\n"
-                . "• !статус — общая сводка бота"
+                . "📢 Рассылка (очередь 30 мин: Услуги ↔ Набор медиа):\n"
+                . "• !рассылка all [текст] — отправить во ВСЕ чаты\n"
+                . "• !рассылка сейчас / услуги / медиа | вкл / выкл | !интервал [мин]\n"
+                . "• !текст [текст / сброс] | !текст медиа [текст / сброс] | !превью [медиа]\n"
+                . "• !тихийчас 23-08 (или выкл) | !антиспам вкл/выкл | !чат вкл/выкл | !чаты\n"
+                . "• !триггеры | !триггер +фраза / -фраза | !кд [сек]\n\n"
+                . "🎯 Авто-дожим и медиа-партнёры (?ref=):\n"
+                . "• !дожим вкл / выкл / время [мин] / тест\n"
+                . "• !партнеры — список медиа, переходы, заказы и балансы\n"
+                . "• !партнер создать <код> <vk_id> [руб] | ставка <код> <руб> | выплата <код> [руб]\n\n"
+                . "🛒 Заявки:\n"
+                . "• /id | /setchat | !заказы | !рефералы | !статус"
             );
             exit('ok');
 
@@ -591,12 +773,16 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
             $nextPostName = ($nextIdx === 0) ? 'Пост №1 (Услуги LUMINA)' : 'Пост №2 (Набор медиа)';
             $quiet = trim((string)($s['quiet_hours'] ?? ''));
             $quietStr = $quiet !== '' ? $quiet . ' МСК' : 'выкл (24/7)';
-            $antiSpamStr = !empty($s['skip_inactive_chats']) ? 'вкл' : 'выкл';
+
+            $nudgeOn = !empty($s['nudge_enabled']) ? '🟢 вкл' : '🔴 выкл';
+            $nudgeMin = (int)round(((int)($s['nudge_delay_sec'] ?? DEFAULT_NUDGE_DELAY_SEC)) / 60);
+            $pendingNudges = count(array_filter($s['shop_funnels'] ?? [], fn($f) => is_array($f) && empty($f['ordered']) && empty($f['nudged'])));
 
             $orders = array_values($s['orders'] ?? []);
             $newCnt = count(array_filter($orders, fn($o) => ($o['status'] ?? '') === 'new'));
             $wrkCnt = count(array_filter($orders, fn($o) => ($o['status'] ?? '') === 'in_progress'));
             $donCnt = count(array_filter($orders, fn($o) => ($o['status'] ?? '') === 'done'));
+            $partnersCnt = count($s['partners'] ?? []);
             $staffChat = getTargetOrderChatPeerId($s);
             $staffStr = $staffChat > 0 ? (string)$staffChat : 'не задан (/setchat)';
 
@@ -605,21 +791,150 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
                 "📊 Статус бота LUMINA:\n"
                 . "━━━━━━━━━━━━━━━━━━\n"
                 . "📢 Авто-рассылка: {$onOff}\n"
-                . "🔄 Следующий в очереди: {$nextPostName}\n"
-                . "⏱ Интервал: {$intMin} мин. (через ~{$nextMin} мин.)\n"
-                . "🌙 Тихие часы: {$quietStr} | 🛡 Антиспам пустых: {$antiSpamStr}\n"
-                . "💬 Активных бесед: {$activeChats} из {$totalChats}\n"
-                . "⚡ Триггеров: " . count($s['triggers']) . " (КД: {$s['trigger_cooldown_sec']} сек.)\n"
+                . "🔄 Следующий пост: {$nextPostName}\n"
+                . "⏱ Интервал: {$intMin} мин. (через ~{$nextMin} мин.) | 🌙 Тихие: {$quietStr}\n"
+                . "💬 Активных бесед: {$activeChats} из {$totalChats} | ⚡ Триггеров: " . count($s['triggers']) . "\n"
                 . "📈 Рассылок: " . (int)($s['stats']['broadcasts_sent'] ?? 0) . " | Триггеров: " . (int)($s['stats']['triggers_fired'] ?? 0) . "\n"
                 . "━━━━━━━━━━━━━━━━━━\n"
+                . "🎯 Авто-дожим: {$nudgeOn} (через {$nudgeMin} мин., в ожидании: {$pendingNudges}, отправлено: " . (int)($s['stats']['nudges_sent'] ?? 0) . ")\n"
+                . "🎬 Медиа-партнёров: {$partnersCnt} (закреплено рефералов: " . count($s['user_refs'] ?? []) . ")\n"
                 . "🛒 Заявки: 🆕 {$newCnt} | 🛠 {$wrkCnt} | ✅ {$donCnt}\n"
                 . "📥 Чат заявок: {$staffStr}"
             );
             exit('ok');
 
+        case 'дожим':
+        case 'nudge':
+            $sub = mb_strtolower($args);
+            if (in_array($sub, ['вкл', 'on', '1'], true)) {
+                updateDb(function (array &$s): void { $s['nudge_enabled'] = true; });
+                sendNewMessage($peerId, "🟢 Мягкий авто-дожим ВКЛЮЧЁН.");
+                exit('ok');
+            }
+            if (in_array($sub, ['выкл', 'off', '0'], true)) {
+                updateDb(function (array &$s): void { $s['nudge_enabled'] = false; });
+                sendNewMessage($peerId, "🔴 Мягкий авто-дожим ВЫКЛЮЧЕН.");
+                exit('ok');
+            }
+            if (in_array($sub, ['тест', 'test', 'превью'], true)) {
+                sendNewMessage($peerId, buildNudgeMessageText('Форум'), getNudgeKeyboard());
+                exit('ok');
+            }
+            if (preg_match('/^(?:время|time|мин)\s+(\d+)$/iu', $args, $nm)) {
+                $mins = (int)$nm[1];
+                if ($mins < 5 || $mins > 1440) {
+                    sendNewMessage($peerId, "⚠️ Укажите задержку в минутах от 5 до 1440 (например: !дожим время 150).");
+                    exit('ok');
+                }
+                updateDb(function (array &$s) use ($mins): void { $s['nudge_delay_sec'] = $mins * 60; });
+                sendNewMessage($peerId, "⏱ Задержка авто-дожима установлена: {$mins} мин.");
+                exit('ok');
+            }
+            sendNewMessage($peerId, "⚠️ Использование:\n• !дожим вкл / выкл\n• !дожим время [минуты] (например 150)\n• !дожим тест");
+            exit('ok');
+
+        case 'партнеры':
+        case 'partners':
+            $s = loadDb();
+            $partners = $s['partners'] ?? [];
+            if (empty($partners)) {
+                sendNewMessage($peerId, "🎬 Медиа-партнёров пока нет. Выдайте партнёру ссылку https://vk.me/club" . VK_GROUP_ID . "?ref=ник или создайте через !партнер создать <код> <vk_id>");
+                exit('ok');
+            }
+            $lines = ["🎬 Медиа-партнёры (" . count($partners) . "):"];
+            foreach ($partners as $p) {
+                $code = (string)$p['code'];
+                $ownerTag = !empty($p['owner_vk_id']) ? "[id{$p['owner_vk_id']}|" . ($p['owner_name'] ?: 'владелец') . "]" : "не привязан";
+                $lines[] = "• {$code} ({$ownerTag}) — кликов: " . (int)($p['clicks'] ?? 0)
+                         . ", заказов: " . (int)($p['orders_done'] ?? 0) . "/" . (int)($p['orders_total'] ?? 0)
+                         . ", баланс: " . (int)($p['balance_rub'] ?? 0) . "₽, баллов: " . (int)($p['free_points'] ?? 0);
+            }
+            sendNewMessage($peerId, implode("\n", $lines));
+            exit('ok');
+
+        case 'партнер':
+        case 'partner':
+            $parts = preg_split('/\s+/u', $args);
+            $actSub = mb_strtolower((string)($parts[0] ?? ''));
+
+            if (in_array($actSub, ['создать', 'add', 'привязать'], true)) {
+                $code = sanitizeRefCode((string)($parts[1] ?? ''));
+                $vkTarget = (int)preg_replace('/\D+/', '', (string)($parts[2] ?? '0'));
+                $rate = isset($parts[3]) ? max(0, (int)$parts[3]) : DEFAULT_PARTNER_REWARD_RUB;
+                if ($code === '' || $vkTarget <= 0) {
+                    sendNewMessage($peerId, "⚠️ Формат: !партнер создать <код> <vk_id> [ставка_руб]\nПример: !партнер создать ivan_crmp 123456789 35");
+                    exit('ok');
+                }
+                $uName = getVkUserName($vkTarget);
+                updateDb(function (array &$s) use ($code, $vkTarget, $uName, $rate): void {
+                    $cur = $s['partners'][$code] ?? [
+                        'code'         => $code,
+                        'clicks'       => 0,
+                        'orders_total' => 0,
+                        'orders_done'  => 0,
+                        'balance_rub'  => 0,
+                        'free_points'  => 0,
+                        'created_at'   => time(),
+                    ];
+                    $cur['owner_vk_id'] = $vkTarget;
+                    $cur['owner_name']  = $uName;
+                    $cur['reward_rub']  = $rate;
+                    $s['partners'][$code] = $cur;
+                });
+                $link = buildPartnerRefUrl($code);
+                sendNewMessage($peerId, "✅ Партнёр {$code} привязан к [id{$vkTarget}|{$uName}] (ставка: {$rate}₽/заказ).\n🔗 Ссылка: {$link}");
+                exit('ok');
+            }
+
+            if (in_array($actSub, ['ставка', 'rate'], true)) {
+                $code = sanitizeRefCode((string)($parts[1] ?? ''));
+                $rate = max(0, (int)($parts[2] ?? -1));
+                if ($code === '' || !isset($parts[2])) {
+                    sendNewMessage($peerId, "⚠️ Формат: !партнер ставка <код> <руб>");
+                    exit('ok');
+                }
+                $s = loadDb();
+                if (!isset($s['partners'][$code])) {
+                    sendNewMessage($peerId, "⚠️ Партнёр «{$code}» не найден.");
+                    exit('ok');
+                }
+                updateDb(function (array &$st) use ($code, $rate): void {
+                    $st['partners'][$code]['reward_rub'] = $rate;
+                });
+                sendNewMessage($peerId, "✅ Ставка партнёра {$code} изменена на {$rate} руб. за закрытый заказ.");
+                exit('ok');
+            }
+
+            if (in_array($actSub, ['выплата', 'payout', 'сброс'], true)) {
+                $code = sanitizeRefCode((string)($parts[1] ?? ''));
+                $amount = isset($parts[2]) ? max(0, (int)$parts[2]) : 0;
+                $s = loadDb();
+                if ($code === '' || !isset($s['partners'][$code])) {
+                    sendNewMessage($peerId, "⚠️ Партнёр «{$code}» не найден.");
+                    exit('ok');
+                }
+                $paid = 0;
+                $newBal = 0;
+                $ownerVk = 0;
+                updateDb(function (array &$st) use ($code, $amount, &$paid, &$newBal, &$ownerVk): void {
+                    $curBal = (int)($st['partners'][$code]['balance_rub'] ?? 0);
+                    $paid = ($amount > 0) ? min($curBal, $amount) : $curBal;
+                    $newBal = max(0, $curBal - $paid);
+                    $st['partners'][$code]['balance_rub'] = $newBal;
+                    $ownerVk = (int)($st['partners'][$code]['owner_vk_id'] ?? 0);
+                });
+                if ($ownerVk > 0 && $paid > 0) {
+                    sendNewMessage($ownerVk, "💸 Выплата по партнёрской программе LUMINA ({$code}): списано {$paid} руб. Остаток на балансе: {$newBal} руб.");
+                }
+                sendNewMessage($peerId, "✅ Выплата для {$code} зафиксирована (-{$paid}₽). Остаток баланса: {$newBal}₽.");
+                exit('ok');
+            }
+
+            sendNewMessage($peerId, "⚠️ Команды партнёров:\n• !партнеры\n• !партнер создать <код> <vk_id> [ставка_руб]\n• !партнер ставка <код> <руб>\n• !партнер выплата <код> [сумма]");
+            exit('ok');
+
         case 'рассылка':
         case 'broadcast':
-            // Поддержка "!рассылка all" и "!рассылка all <произвольный текст>"
             if (preg_match('/^(all|все)(?:\s+(.*))?$/isu', $args, $am)) {
                 $customMsg = trim((string)($am[2] ?? ''));
                 $res = runBroadcast(true, 'all', $customMsg);
@@ -658,13 +973,7 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
                 sendNewMessage($peerId, "🔴 Авто-рассылка ВЫКЛЮЧЕНА.");
                 exit('ok');
             }
-            sendNewMessage(
-                $peerId,
-                "⚠️ Использование:\n"
-                . "• !рассылка all [текст] — отправить во все чаты\n"
-                . "• !рассылка сейчас / услуги / медиа\n"
-                . "• !рассылка вкл / выкл"
-            );
+            sendNewMessage($peerId, "⚠️ Использование:\n• !рассылка all [текст]\n• !рассылка сейчас / услуги / медиа\n• !рассылка вкл / выкл");
             exit('ok');
 
         case 'интервал':
@@ -685,7 +994,7 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
             $sub = mb_strtolower($args);
             if (in_array($sub, ['выкл', 'off', '0', 'сброс'], true)) {
                 updateDb(function (array &$s): void { $s['quiet_hours'] = ''; });
-                sendNewMessage($peerId, "☀️ Тихие часы выключены — рассылка работает 24/7.");
+                sendNewMessage($peerId, "☀️ Тихие часы выключены — рассылка и авто-дожим работают 24/7.");
                 exit('ok');
             }
             if (!preg_match('/^(\d{1,2})\s*-\s*(\d{1,2})$/', $args, $qm) || (int)$qm[1] > 23 || (int)$qm[2] > 23) {
@@ -702,12 +1011,12 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
             $sub = mb_strtolower($args);
             if (in_array($sub, ['вкл', 'on', '1'], true)) {
                 updateDb(function (array &$s): void { $s['skip_inactive_chats'] = true; });
-                sendNewMessage($peerId, "🛡 Антиспам неактивных чатов ВКЛЮЧЁН (бот не шлёт авто-рассылку повторно в чат, где с прошлого поста не было новых сообщений).");
+                sendNewMessage($peerId, "🛡 Антиспам неактивных чатов ВКЛЮЧЁН.");
                 exit('ok');
             }
             if (in_array($sub, ['выкл', 'off', '0'], true)) {
                 updateDb(function (array &$s): void { $s['skip_inactive_chats'] = false; });
-                sendNewMessage($peerId, "📢 Антиспам неактивных чатов ВЫКЛЮЧЕН (рассылка идёт во все активные беседы строго по таймеру).");
+                sendNewMessage($peerId, "📢 Антиспам неактивных чатов ВЫКЛЮЧЕН.");
                 exit('ok');
             }
             sendNewMessage($peerId, "⚠️ Использование: !антиспам вкл / выкл");
@@ -851,7 +1160,8 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
             $lines = ["📦 Последние заявки (" . count($orders) . " всего):"];
             foreach ($last as $o) {
                 $ic = $icons[$o['status'] ?? 'new'] ?? '🆕';
-                $lines[] = "{$ic} #{$o['id']} {$o['service_emoji']} {$o['service_title']} — [id{$o['user_id']}|{$o['user_name']}]";
+                $refTag = !empty($o['ref_partner_code']) ? " [ref:{$o['ref_partner_code']}]" : '';
+                $lines[] = "{$ic} #{$o['id']} {$o['service_emoji']} {$o['service_title']}{$refTag} — [id{$o['user_id']}|{$o['user_name']}]";
             }
             sendNewMessage($peerId, implode("\n", $lines));
             exit('ok');
@@ -902,13 +1212,23 @@ if ($peerId > 2000000000) {
     exit('ok');
 }
 
-// 4.5. ЛС СООБЩЕСТВА: Магазин, «Описать свой заказ» и оформление заявки
+// 4.5. ЛС СООБЩЕСТВА: Магазин, Кабинет медиа, Описать свой заказ и Авто-реф
 $payloadCmd = '';
 if (!empty($msg['payload'])) {
     $pl = json_decode((string)$msg['payload'], true);
     if (is_array($pl)) {
         $payloadCmd = (string)($pl['cmd'] ?? $pl['command'] ?? '');
     }
+}
+
+// Кабинет медиа-партнёра (для любого пользователя в ЛС)
+if (
+    $payloadCmd === 'partner_cabinet'
+    || preg_match('/^(?:🎬\s*)?(кабинет\s+медиа|партнерка|партнёрка|рефка|моя\s+ссылка|!реф)$/iu', $cleanText)
+) {
+    clearUserSession($fromId);
+    showPartnerCabinet($fromId);
+    exit('ok');
 }
 
 if (
@@ -936,8 +1256,50 @@ if (is_array($sess) && $cleanText !== '') {
     $step = (string)($sess['step'] ?? '');
     $uiCmid = (int)($sess['ui_cmid'] ?? 0);
 
-    // Шаг 1 для «Описать свой заказ»: клиент написал текст заказа -> переходим к вопросу «откуда узнал»
+    // Создание реф-ссылки медиа-партнёром
+    if ($step === 'wait_partner_code') {
+        $desiredCode = sanitizeRefCode($cleanText);
+        if ($desiredCode === '' || $desiredCode === 'media_post') {
+            sendNewMessage($peerId, "⚠️ Некорректный код. Введите от 2 до 24 символов (буквы, цифры, _ или -), без пробелов:");
+            exit('ok');
+        }
+        $dbSnap = loadDb();
+        if (isset($dbSnap['partners'][$desiredCode]) && (int)($dbSnap['partners'][$desiredCode]['owner_vk_id'] ?? 0) > 0 && (int)$dbSnap['partners'][$desiredCode]['owner_vk_id'] !== $fromId) {
+            sendNewMessage($peerId, "⚠️ Код «{$desiredCode}» уже занят другим партнёром. Придумайте другой:");
+            exit('ok');
+        }
+
+        $uName = getVkUserName($fromId);
+        updateDb(function (array &$st) use ($desiredCode, $fromId, $uName): void {
+            $cur = $st['partners'][$desiredCode] ?? [
+                'code'         => $desiredCode,
+                'reward_rub'   => DEFAULT_PARTNER_REWARD_RUB,
+                'clicks'       => 0,
+                'orders_total' => 0,
+                'orders_done'  => 0,
+                'balance_rub'  => 0,
+                'free_points'  => 0,
+                'created_at'   => time(),
+            ];
+            $cur['owner_vk_id'] = $fromId;
+            $cur['owner_name']  = $uName;
+            $st['partners'][$desiredCode] = $cur;
+            unset($st['sessions'][(string)$fromId]);
+        });
+
+        showPartnerCabinet($fromId, $uiCmid > 0 ? $uiCmid : null);
+        exit('ok');
+    }
+
+    // Шаг 1 для «Описать свой заказ»
     if ($step === 'wait_custom_desc') {
+        // Если клиент уже пришёл по ?ref= — сразу отправляем заказ без лишнего вопроса!
+        $boundCode = getBoundUserRefCode($fromId);
+        if ($boundCode !== '') {
+            finalizeAndSubmitOrder($fromId, 'custom', $boundCode, $uiCmid > 0 ? $uiCmid : null, $cleanText);
+            exit('ok');
+        }
+
         setUserSession($fromId, [
             'step'        => 'wait_referral',
             'service_key' => 'custom',
@@ -971,10 +1333,17 @@ if (is_array($sess) && $cleanText !== '') {
     }
 }
 
+// Если пользователь впервые зашёл по ?ref= и прислал приветствие — сразу открываем магазин
+if ($justBoundRef !== null) {
+    sendNewMessage($peerId, "👋 Добро пожаловать в LUMINA!", getBottomMenuKeyboard());
+    showCatalogUi($peerId);
+    exit('ok');
+}
+
 // Подсказка кнопки «Магазин» на произвольное сообщение в ЛС
 sendNewMessage(
     $peerId,
-    "Чтобы выбрать услугу, описать свой заказ или подать заявку в медиа, нажмите кнопку «🛒 Магазин» 👇",
+    "Чтобы выбрать услугу, описать свой заказ или открыть кабинет медиа-партнёра, воспользуйтесь кнопками ниже 👇",
     getBottomMenuKeyboard()
 );
 

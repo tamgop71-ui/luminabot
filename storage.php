@@ -32,6 +32,15 @@ function getDefaultDbState(): array {
         'sessions'               => [],
         'orders'                 => [],
 
+        // Партнёрская программа (?ref=) для медиа
+        'partners'               => [], // code => ['code', 'owner_vk_id', 'owner_name', 'reward_rub', 'clicks', 'orders_total', 'orders_done', 'balance_rub', 'free_points', 'created_at']
+        'user_refs'              => [], // vk_id => ['code', 'bound_at', 'source']
+
+        // Мягкий авто-дожим брошенных просмотров магазина
+        'nudge_enabled'          => true,
+        'nudge_delay_sec'        => DEFAULT_NUDGE_DELAY_SEC,
+        'shop_funnels'           => [], // vk_id => ['opened_at', 'last_activity_at', 'last_service_title', 'ordered', 'nudged']
+
         // Авторассылка по очереди (0 = услуги, 1 = набор медиа) каждые 30 мин
         'broadcast_enabled'      => true,
         'broadcast_interval_sec' => DEFAULT_BROADCAST_INTERVAL_SEC,
@@ -47,6 +56,7 @@ function getDefaultDbState(): array {
         'stats'                  => [
             'broadcasts_sent' => 0,
             'triggers_fired'  => 0,
+            'nudges_sent'     => 0,
         ],
     ];
 }
@@ -126,6 +136,269 @@ function clearUserSession(int $vkId): void {
 }
 
 // ==========================================================
+// ПАРТНЁРСКАЯ ПРОГРАММА (?ref=) ДЛЯ МЕДИА
+// ==========================================================
+
+/**
+ * Фиксирует переход пользователя по реф-ссылке https://vk.me/club...?ref=CODE
+ */
+function bindUserReferralCode(int $userId, string $rawRef, string $refSource = ''): ?string {
+    $code = sanitizeRefCode($rawRef);
+    if ($userId <= 0 || $code === '' || $code === 'media_post') {
+        return null;
+    }
+
+    $boundCode = null;
+    updateDb(function (array &$db) use ($userId, $code, $refSource, &$boundCode): void {
+        $uKey = (string)$userId;
+        // Не перезаписываем уже закреплённого за клиентом партнёра
+        if (!empty($db['user_refs'][$uKey]['code'])) {
+            $boundCode = (string)$db['user_refs'][$uKey]['code'];
+            return;
+        }
+
+        // Не позволяем пользователю закрепить самого себя за своим же кодом
+        if (!empty($db['partners'][$code]) && (int)($db['partners'][$code]['owner_vk_id'] ?? 0) === $userId) {
+            return;
+        }
+
+        if (!isset($db['partners'][$code])) {
+            $db['partners'][$code] = [
+                'code'         => $code,
+                'owner_vk_id'  => 0,
+                'owner_name'   => '',
+                'reward_rub'   => DEFAULT_PARTNER_REWARD_RUB,
+                'clicks'       => 0,
+                'orders_total' => 0,
+                'orders_done'  => 0,
+                'balance_rub'  => 0,
+                'free_points'  => 0,
+                'created_at'   => time(),
+            ];
+        }
+
+        $db['partners'][$code]['clicks'] = (int)($db['partners'][$code]['clicks'] ?? 0) + 1;
+        $db['user_refs'][$uKey] = [
+            'code'     => $code,
+            'bound_at' => time(),
+            'source'   => $refSource,
+        ];
+        $boundCode = $code;
+    });
+
+    if ($boundCode !== null) {
+        file_put_contents('php://stderr', "[REF BOUND] user={$userId} code={$boundCode}" . PHP_EOL);
+    }
+    return $boundCode;
+}
+
+function getBoundUserRefCode(int $userId, ?array $db = null): string {
+    $db = $db ?? loadDb();
+    return (string)($db['user_refs'][(string)$userId]['code'] ?? '');
+}
+
+function findPartnerByVkId(int $vkId, ?array $db = null): ?array {
+    $db = $db ?? loadDb();
+    foreach (($db['partners'] ?? []) as $p) {
+        if (is_array($p) && (int)($p['owner_vk_id'] ?? 0) === $vkId) {
+            return $p;
+        }
+    }
+    return null;
+}
+
+/**
+ * Начисляет награду медиа-партнёру после успешного закрытия заказа
+ */
+function rewardPartnerForCompletedOrder(string $partnerCode, array $order): ?array {
+    $code = sanitizeRefCode($partnerCode);
+    if ($code === '') return null;
+
+    $result = null;
+    updateDb(function (array &$db) use ($code, &$result): void {
+        if (!isset($db['partners'][$code])) {
+            $db['partners'][$code] = [
+                'code'         => $code,
+                'owner_vk_id'  => 0,
+                'owner_name'   => '',
+                'reward_rub'   => DEFAULT_PARTNER_REWARD_RUB,
+                'clicks'       => 0,
+                'orders_total' => 1,
+                'orders_done'  => 0,
+                'balance_rub'  => 0,
+                'free_points'  => 0,
+                'created_at'   => time(),
+            ];
+        }
+
+        $rewardRub = max(0, (int)($db['partners'][$code]['reward_rub'] ?? DEFAULT_PARTNER_REWARD_RUB));
+        $db['partners'][$code]['orders_done'] = (int)($db['partners'][$code]['orders_done'] ?? 0) + 1;
+        $db['partners'][$code]['balance_rub'] = (int)($db['partners'][$code]['balance_rub'] ?? 0) + $rewardRub;
+        $db['partners'][$code]['free_points'] = (int)($db['partners'][$code]['free_points'] ?? 0) + 1;
+
+        $result = [
+            'partner'    => $db['partners'][$code],
+            'reward_rub' => $rewardRub,
+        ];
+    });
+
+    if (is_array($result)) {
+        $p = $result['partner'];
+        $ownerVk = (int)($p['owner_vk_id'] ?? 0);
+        if ($ownerVk > 0) {
+            $freeLeft = max(0, 3 - ((int)$p['free_points'] % 3));
+            $freeNote = ($freeLeft === 3 && (int)$p['free_points'] > 0)
+                ? "🎁 Доступна 1 бесплатная услуга (настройка / роли / стиль)!"
+                : "🎁 До бесплатной услуги осталось заказов: {$freeLeft}";
+
+            sendNewMessage(
+                $ownerVk,
+                "💸 Бонус по вашей реф-ссылке ({$code})!\n"
+                . "━━━━━━━━━━━━━━━━━━\n"
+                . "✅ Закрыт заказ #{$order['id']} ({$order['service_emoji']} {$order['service_title']})\n"
+                . "➕ Начислено: +{$result['reward_rub']} руб. и +1 балл\n"
+                . "💰 Текущий баланс: {$p['balance_rub']} руб. | Баллов: {$p['free_points']}\n"
+                . "{$freeNote}"
+            );
+        }
+    }
+
+    return $result;
+}
+
+// ==========================================================
+// МЯГКИЙ АВТО-ДОЖИМ (БРОШЕННЫЕ ПРОСМОТРЫ МАГАЗИНА)
+// ==========================================================
+
+function recordShopVisit(int $userId, string $serviceTitle = ''): void {
+    if ($userId <= 0 || $userId > 2000000000) return;
+
+    updateDb(function (array &$db) use ($userId, $serviceTitle): void {
+        $k = (string)$userId;
+        $now = time();
+        $cur = $db['shop_funnels'][$k] ?? null;
+
+        // Если прошлый визит был больше 24 часов назад и заказ не оставлен — открываем новую сессию воронки
+        if (!is_array($cur) || (($now - (int)($cur['last_activity_at'] ?? 0)) > 86400 && !empty($cur['nudged']))) {
+            $db['shop_funnels'][$k] = [
+                'user_id'            => $userId,
+                'opened_at'          => $now,
+                'last_activity_at'   => $now,
+                'last_service_title' => $serviceTitle,
+                'ordered'            => false,
+                'nudged'             => false,
+            ];
+            return;
+        }
+
+        // Если пользователь уже оформил заказ недавно — не запускаем новый дожим сразу
+        if (!empty($cur['ordered']) && ($now - (int)($cur['last_activity_at'] ?? 0)) < 43200) {
+            return;
+        }
+
+        $db['shop_funnels'][$k]['last_activity_at'] = $now;
+        $db['shop_funnels'][$k]['ordered'] = false;
+        if ($serviceTitle !== '') {
+            $db['shop_funnels'][$k]['last_service_title'] = $serviceTitle;
+        }
+    });
+}
+
+function markShopOrdered(int $userId): void {
+    if ($userId <= 0) return;
+    updateDb(function (array &$db) use ($userId): void {
+        $k = (string)$userId;
+        if (isset($db['shop_funnels'][$k])) {
+            $db['shop_funnels'][$k]['ordered'] = true;
+            $db['shop_funnels'][$k]['last_activity_at'] = time();
+        }
+    });
+}
+
+function buildNudgeMessageText(string $lastService = ''): string {
+    $catHint = ($lastService !== '')
+        ? "Вы недавно заглядывали в раздел «{$lastService}» в нашем магазине LUMINA 👋\n\n"
+        : "Вы недавно заглядывали в магазин LUMINA 👋\n\n";
+
+    return $catHint
+         . "Если остались вопросы или не уверены, что именно выбрать — просто напишите сюда! Подскажем оптимальный вариант под ваш движок (XenForo, IPS и др.) и заранее рассчитаем точную стоимость вашей задачи.\n\n"
+         . "Можете описать задачу своими словами кнопкой ниже 👇";
+}
+
+function getNudgeKeyboard(): string {
+    return makeInlineKeyboard([
+        [
+            ['label' => '✍️ Описать задачу / узнать цену', 'payload' => ['act' => 'custom_order'], 'color' => 'positive'],
+        ],
+        [
+            ['label' => '🛒 Открыть магазин', 'payload' => ['act' => 'catalog'], 'color' => 'primary'],
+        ],
+    ]);
+}
+
+function processShopNudges(): int {
+    $state = loadDb();
+    if (empty($state['nudge_enabled'])) {
+        return 0;
+    }
+    if (isQuietHoursNow((string)($state['quiet_hours'] ?? ''))) {
+        return 0;
+    }
+
+    $delay = max(300, (int)($state['nudge_delay_sec'] ?? DEFAULT_NUDGE_DELAY_SEC));
+    $now   = time();
+    $due   = [];
+
+    foreach (($state['shop_funnels'] ?? []) as $uKey => $f) {
+        if (!is_array($f)) continue;
+        if (!empty($f['ordered']) || !empty($f['nudged'])) continue;
+        $lastAct = (int)($f['last_activity_at'] ?? 0);
+        // Окно отправки: от 2.5 часов до 24 часов после просмотра
+        if ($lastAct > 0 && ($now - $lastAct) >= $delay && ($now - $lastAct) <= 86400) {
+            $due[$uKey] = $f;
+        }
+    }
+
+    if (empty($due)) {
+        return 0;
+    }
+
+    $sentCount = 0;
+    $processedKeys = [];
+
+    foreach ($due as $uKey => $f) {
+        $uid = (int)($f['user_id'] ?? $uKey);
+        if ($uid <= 0 || isOwner($uid)) {
+            $processedKeys[] = $uKey;
+            continue;
+        }
+        $lastSrv = (string)($f['last_service_title'] ?? '');
+        $res = sendNewMessage($uid, buildNudgeMessageText($lastSrv), getNudgeKeyboard());
+        $raw = $res['raw'] ?? [];
+        if (empty($raw['error'])) {
+            $sentCount++;
+        }
+        $processedKeys[] = $uKey;
+        usleep(120000);
+    }
+
+    updateDb(function (array &$db) use ($processedKeys, $sentCount): void {
+        foreach ($processedKeys as $pk) {
+            if (isset($db['shop_funnels'][$pk])) {
+                $db['shop_funnels'][$pk]['nudged'] = true;
+                $db['shop_funnels'][$pk]['nudged_at'] = time();
+            }
+        }
+        $db['stats']['nudges_sent'] = (int)($db['stats']['nudges_sent'] ?? 0) + $sentCount;
+    });
+
+    if ($sentCount > 0) {
+        file_put_contents('php://stderr', "[NUDGE] Sent {$sentCount} gentle follow-ups." . PHP_EOL);
+    }
+    return $sentCount;
+}
+
+// ==========================================================
 // БЕСЕДЫ, ТРИГГЕРЫ И ОЧЕРЕДЬ РАССЫЛКИ
 // ==========================================================
 
@@ -149,7 +422,6 @@ function registerChatIfNew(int $peerId, bool $userSpoke = false): void {
     }
 
     if ($userSpoke) {
-        // Обновляем отметку активности участников (не чаще раза в 60 сек, чтобы не дёргать диск)
         $lastAct = (int)($state['chats'][$key]['last_user_at'] ?? 0);
         if ((time() - $lastAct) > 60) {
             updateDb(function (array &$s) use ($key): void {
@@ -227,14 +499,6 @@ function isQuietHoursNow(string $range): bool {
     return ($curH >= $startH || $curH < $endH);
 }
 
-/**
- * Рассылка по беседам:
- * $mode:
- *  - 'auto'    : чередует Пост №1 (услуги) и Пост №2 (набор медиа) каждые 30 минут по активным беседам
- *  - 'services': принудительно отправляет Пост №1 (услуги) в активные беседы
- *  - 'media'   : принудительно отправляет Пост №2 (набор медиа) в активные беседы
- *  - 'all'     : отправляет во ВСЕ беседы (включая выключенные, кроме чата заявок). Если задан $customText — шлёт его!
- */
 function runBroadcast(bool $manual = false, string $mode = 'auto', string $customText = ''): array {
     $state = loadDb();
     $chats = $state['chats'] ?? [];
@@ -272,17 +536,14 @@ function runBroadcast(bool $manual = false, string $mode = 'auto', string $custo
         $pid = (int)$pidStr;
         if ($pid <= 2000000000) continue;
 
-        // Рабочий чат заявок не засоряем рекламной рассылкой
         if ($staffPeerId > 0 && $pid === $staffPeerId) {
             continue;
         }
 
-        // В режиме 'all' игнорируем флаг enabled=false и шлём во ВСЕ беседы!
         if ($mode !== 'all' && empty($info['enabled'])) {
             continue;
         }
 
-        // Антиспам пустых бесед (только для автоматической фоновой рассылки)
         if (!$manual && $mode === 'auto' && $skipInactive && $lastBroadcastAt > 0) {
             $lastUserAt = (int)($info['last_user_at'] ?? 0);
             if ($lastUserAt < $lastBroadcastAt) {

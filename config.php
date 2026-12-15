@@ -8,6 +8,9 @@ define('VK_GROUP_TOKEN', trim((string)(getenv('VK_GROUP_TOKEN') ?: '')));
 define('VK_CONFIRMATION_TOKEN', trim((string)(getenv('VK_CONFIRMATION_TOKEN') ?: '')));
 define('VK_SECRET_KEY', trim((string)(getenv('VK_SECRET_KEY') ?: '')));
 
+// ID сообщества (для формирования автоматических реф-ссылок https://vk.me/club<ID>?ref=...)
+define('VK_GROUP_ID', max(1, (int)(getenv('VK_GROUP_ID') ?: 243796188)));
+
 // ID беседы для заявок (узнаётся командой /id в нужной беседе, например 2000000001)
 define('ORDER_CHAT_PEER_ID', (int)(getenv('ORDER_CHAT_PEER_ID') ?: 0));
 
@@ -29,6 +32,12 @@ define('BOT_OWNER_IDS', $ownerIds);
 define('DEFAULT_BROADCAST_INTERVAL_SEC', max(60, (int)(getenv('BROADCAST_INTERVAL_SEC') ?: 1800)));
 // Анти-спам задержка на срабатывание триггера в одном чате (секунд)
 define('DEFAULT_TRIGGER_COOLDOWN_SEC', max(5, (int)(getenv('TRIGGER_COOLDOWN_SEC') ?: 120)));
+
+// Мягкий авто-дожим: через сколько секунд после просмотра магазина без заказа напомнить о себе (по умолчанию 2.5 часа = 9000 сек)
+define('DEFAULT_NUDGE_DELAY_SEC', max(300, (int)(getenv('NUDGE_DELAY_SEC') ?: 9000)));
+
+// Награда медиа-партнёру по умолчанию за каждый выполненный заказ (руб. + 1 балл на бесплатную услугу)
+define('DEFAULT_PARTNER_REWARD_RUB', max(0, (int)(getenv('PARTNER_REWARD_RUB') ?: 30)));
 
 define('DATA_DIR', '/app/data');
 if (!is_dir(DATA_DIR)) {
@@ -77,17 +86,17 @@ define('DEFAULT_MEDIA_TEXT', <<<'TXT'
 
 Что мы даём нашим медиа:
 
-💸 Процент с каждого приведённого клиента (по твоему нику или промокоду)
+💸 Процент и бонусы с каждого приведённого клиента (по персональной реф-ссылке)
 
-💎 Бесплатное создание форума, стильных красок (ролей), дизайна или плагинов под твой проект
+💎 Бесплатное создание форума, стильных красок (ролей), дизайна или плагинов за накопленные баллы
 
 ⚡ Приоритетную техническую поддержку и помощь с настройкой форума 24/7
 
-🔥 Эксклюзивные бонусы и повышение процента для активных контент-мейкеров
+🔥 Повышенные ставки для активных контент-мейкеров
 
 Требования минимальные — желание снимать/рекомендовать нас и живая аудитория.
 
-👉 Хочешь в команду? Пиши в ЛС сообщества или жми кнопку «🎬 Сотрудничество / Медиа» в магазине!
+👉 Получи свою реф-ссылку прямо в ЛС сообщества в разделе «🎬 Сотрудничество / Медиа»!
 
 сообщество-
 https://m.vk.ru/club243796188
@@ -161,12 +170,26 @@ define('SHOP_SERVICES', [
     'media' => [
         'title'       => 'Сотрудничество / Медиа',
         'emoji'       => '🎬',
-        'description' => 'Набор медиа-партнёров LUMINA: процент с приведённых заказов, бесплатные услуги по форумам/стилям/плагинам и поддержка 24/7.',
+        'description' => 'Набор медиа-партнёров LUMINA: личная реф-ссылка (https://vk.me/club' . VK_GROUP_ID . '?ref=ваш_ник), автоматические начисления с каждого закрытого заказа и бесплатные услуги за баллы.',
     ],
 ]);
 
 function isOwner(int $vkId): bool {
     return in_array($vkId, BOT_OWNER_IDS, true);
+}
+
+function buildPartnerRefUrl(string $code): string {
+    return 'https://vk.me/club' . VK_GROUP_ID . '?ref=' . rawurlencode($code);
+}
+
+function sanitizeRefCode(string $raw): string {
+    $s = trim(mb_strtolower($raw));
+    $s = (string)preg_replace('/[^a-z0-9а-яё_-]+/iu', '_', $s);
+    $s = trim($s, '_-');
+    if (mb_strlen($s) < 2 || mb_strlen($s) > 32) {
+        return '';
+    }
+    return $s;
 }
 
 function makeInlineKeyboard(array $rows): string {
@@ -208,39 +231,32 @@ function makeInlineKeyboard(array $rows): string {
     return json_encode(['inline' => true, 'buttons' => $vkRows], JSON_UNESCAPED_UNICODE);
 }
 
-/**
- * Inline-кнопки под постом №1 (Услуги LUMINA)
- */
 function getPromoKeyboard(): string {
+    $gid = VK_GROUP_ID;
     return makeInlineKeyboard([
         [
-            ['type' => 'open_link', 'link' => 'https://vk.me/club243796188', 'label' => '🛒 Заказать в ЛС'],
+            ['type' => 'open_link', 'link' => "https://vk.me/club{$gid}", 'label' => '🛒 Заказать в ЛС'],
         ],
         [
-            ['type' => 'open_link', 'link' => 'https://m.vk.ru/club243796188', 'label' => '💬 Сообщество ВК'],
+            ['type' => 'open_link', 'link' => "https://m.vk.ru/club{$gid}", 'label' => '💬 Сообщество ВК'],
             ['type' => 'open_link', 'link' => 'https://t.me/luminaforum', 'label' => '📢 Наш ТГК'],
         ],
     ]);
 }
 
-/**
- * Inline-кнопки под постом №2 (Набор медиа в LUMINA)
- */
 function getMediaPromoKeyboard(): string {
+    $gid = VK_GROUP_ID;
     return makeInlineKeyboard([
         [
-            ['type' => 'open_link', 'link' => 'https://vk.me/club243796188', 'label' => '🎬 Подать заявку в медиа'],
+            ['type' => 'open_link', 'link' => "https://vk.me/club{$gid}?ref=media_post", 'label' => '🎬 Стать медиа-партнёром'],
         ],
         [
-            ['type' => 'open_link', 'link' => 'https://m.vk.ru/club243796188', 'label' => '💬 Сообщество ВК'],
+            ['type' => 'open_link', 'link' => "https://m.vk.ru/club{$gid}", 'label' => '💬 Сообщество ВК'],
             ['type' => 'open_link', 'link' => 'https://t.me/luminaforum', 'label' => '📢 Наш ТГК'],
         ],
     ]);
 }
 
-/**
- * Постоянная нижняя клавиатура с кнопкой «Магазин» в ЛС сообщества
- */
 function getBottomMenuKeyboard(): string {
     return json_encode([
         'one_time' => false,
@@ -254,6 +270,14 @@ function getBottomMenuKeyboard(): string {
                         'payload' => json_encode(['cmd' => 'shop'], JSON_UNESCAPED_UNICODE),
                     ],
                     'color' => 'positive',
+                ],
+                [
+                    'action' => [
+                        'type'    => 'text',
+                        'label'   => '🎬 Кабинет медиа',
+                        'payload' => json_encode(['cmd' => 'partner_cabinet'], JSON_UNESCAPED_UNICODE),
+                    ],
+                    'color' => 'primary',
                 ],
             ],
         ],
