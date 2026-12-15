@@ -1,6 +1,19 @@
 #!/bin/sh
 mkdir -p /app/data
 
+# 1. Самовосстанавливающийся фоновый планировщик рассылки (worker.php)
+(
+  while true; do
+    php /app/worker.php &
+    WPID=$!
+    echo "$WPID" > /tmp/worker.pid
+    wait "$WPID"
+    echo "[WATCHDOG] worker.php exited, restarting in 3s..." >&2
+    sleep 3
+  done
+) &
+
+# 2. Healthcheck-сторож
 (
   sleep 10
   HTTP_FAILS=0
@@ -20,6 +33,7 @@ mkdir -p /app/data
   done
 ) &
 
+# 3. Веб-сервер Callback API
 while true; do
   php -S 0.0.0.0:8080 /app/bot.php &
   HPID=$!

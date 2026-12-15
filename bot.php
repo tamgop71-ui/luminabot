@@ -16,7 +16,7 @@ if ($path === '/health' || $path === '/ping') {
 $rawInput = (string)file_get_contents('php://input');
 if ($rawInput === '') {
     http_response_code(200);
-    exit('LUMINA Orders Bot is running.');
+    exit('LUMINA Bot (Orders + 30m Broadcast) is running.');
 }
 
 $data = json_decode($rawInput, true);
@@ -37,7 +37,7 @@ if (VK_SECRET_KEY !== '' && (($data['secret'] ?? '') !== VK_SECRET_KEY)) {
 }
 
 // ==========================================================
-// КЛАВИАТУРЫ И КАРТОЧКИ ИНТЕРФЕЙСА
+// КЛАВИАТУРЫ И КАРТОЧКИ МАГАЗИНА
 // ==========================================================
 
 function getCatalogKeyboard(): string {
@@ -128,7 +128,7 @@ function buildStaffOrderKeyboard(array $order): string {
 }
 
 function showCatalogUi(int $peerId, ?int $cmid = null): void {
-    $text = "✦ ── МАГАЗИН УСЛУГ ── ✦\n\n"
+    $text = "✦ ── МАГАЗИН УСЛУГ LUMINA ── ✦\n\n"
           . "Выберите нужную категорию кнопкой ниже, чтобы посмотреть описание и оформить заказ:";
 
     if ($cmid !== null && $cmid > 0 && editMessage($peerId, $cmid, $text, getCatalogKeyboard())) {
@@ -137,9 +137,6 @@ function showCatalogUi(int $peerId, ?int $cmid = null): void {
     sendNewMessage($peerId, $text, getCatalogKeyboard());
 }
 
-/**
- * Создание заказа и отправка карточки заявки в беседу персонала
- */
 function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referral, ?int $userCmid = null): void {
     $services = SHOP_SERVICES;
     if (!isset($services[$serviceKey])) {
@@ -176,7 +173,6 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
         unset($db['sessions'][(string)$userId]);
     });
 
-    // Отправляем заявку в беседу (если настроена) или владельцам в ЛС
     $staffPeerId = getTargetOrderChatPeerId();
     $staffText   = buildStaffOrderText($order);
     $staffKb     = buildStaffOrderKeyboard($order);
@@ -193,17 +189,15 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
             });
         }
     } else {
-        // Если ORDER_CHAT_PEER_ID ещё не указан — дублируем владельцам в ЛС с подсказкой
         foreach (BOT_OWNER_IDS as $ownId) {
             sendNewMessage($ownId, $staffText . "\n\n⚠️ Беседа для заявок не привязана! Напишите /id или /setchat в нужной беседе.", $staffKb);
         }
     }
 
-    // Отвечаем покупателю
     $clientText = "✅ Заявка #{$order['id']} успешно отправлена!\n\n"
                 . "📦 Услуга: {$srv['emoji']} {$srv['title']}\n"
                 . "📢 Откуда узнали: {$refClean}\n\n"
-                . "Мы уже передали ваш заказ команде — скоро свяжемся с вами и уведомим здесь, как только возьмём его в работу!";
+                . "Мы уже передали ваш заказ команде LUMINA — скоро свяжемся с вами и уведомим здесь, как только возьмём его в работу!";
 
     $clientKb = makeInlineKeyboard([
         [
@@ -234,7 +228,6 @@ if ($data['type'] === 'message_event') {
         exit('ok');
     }
 
-    // --- Действия покупателя в ЛС ---
     if ($act === 'catalog') {
         answerCallbackEvent($eventId, $userId, $peerId);
         clearUserSession($userId);
@@ -301,12 +294,11 @@ if ($data['type'] === 'message_event') {
         exit('ok');
     }
 
-    // --- Действия персонала в беседе заказов ---
+    // Действия персонала в беседе заявок
     if (in_array($act, ['staff_take', 'staff_done', 'staff_reject'], true)) {
         $oid = (int)($payload['id'] ?? 0);
         $targetChat = getTargetOrderChatPeerId();
 
-        // Разрешаем нажимать кнопки владельцам бота или участникам привязанной беседы заказов
         if (!isOwner($userId) && ($targetChat <= 0 || $peerId !== $targetChat)) {
             answerCallbackEvent($eventId, $userId, $peerId, 'Недостаточно прав');
             exit('ok');
@@ -382,7 +374,7 @@ if ($data['type'] === 'message_event') {
                 sendNewMessage(
                     (int)$updated['user_id'],
                     "🎉 Ваш заказ #{$oid} ({$updated['service_emoji']} {$updated['service_title']}) полностью готов!\n\n"
-                    . "Спасибо, что выбрали наш магазин! Будем очень благодарны, если вы оставите короткий отзыв о нашей работе по кнопке ниже 👇",
+                    . "Спасибо, что выбрали LUMINA! Будем очень благодарны, если вы оставите короткий отзыв о нашей работе по кнопке ниже 👇",
                     $reviewKb
                 );
             }
@@ -438,17 +430,42 @@ if ($data['type'] !== 'message_new') {
 $msg    = $data['object']['message'] ?? [];
 $peerId = (int)($msg['peer_id'] ?? 0);
 $fromId = (int)($msg['from_id'] ?? 0);
+$cmid   = (int)($msg['conversation_message_id'] ?? 0);
 $text   = trim((string)($msg['text'] ?? ''));
 
-if ($peerId <= 0 || $fromId <= 0) {
+if ($peerId <= 0) {
     exit('ok');
 }
 
-// Убираем упоминание группы в начале сообщения (в беседах ВК часто шлёт [club123|Имя] /id)
-$cleanText = (string)preg_replace('/^(?:\[club\d+\|[^\]]+\]|@club\d+)\s*,?\s*/iu', '', $text);
-$lowerText = mb_strtolower($cleanText);
+// 4.1. Системные события беседы (приглашение / исключение самого бота)
+if (!empty($msg['action']['type'])) {
+    $actType = (string)$msg['action']['type'];
+    $actMemberId = (int)($msg['action']['member_id'] ?? 0);
 
-// --- Команда /id (работает и в беседе, и в ЛС) ---
+    if ($actType === 'chat_invite_user' && $actMemberId < 0 && $peerId > 2000000000) {
+        registerChatIfNew($peerId);
+        sendNewMessage($peerId, "✅ Бот LUMINA подключён к беседе!\nРассылка (раз в 30 минут) и триггеры активны.", getPromoKeyboard());
+        exit('ok');
+    }
+    if ($actType === 'chat_kick_user' && $actMemberId < 0 && $peerId > 2000000000) {
+        removeChatFromState($peerId);
+        exit('ok');
+    }
+    exit('ok');
+}
+
+if ($fromId <= 0) {
+    exit('ok');
+}
+
+// Автоматически запоминаем беседу, в которой есть бот
+if ($peerId > 2000000000) {
+    registerChatIfNew($peerId);
+}
+
+$cleanText = (string)preg_replace('/^(?:\[club\d+\|[^\]]+\]|@club\d+)\s*,?\s*/iu', '', $text);
+
+// 4.2. Команда /id (работает и в беседе, и в ЛС)
 if (preg_match('/^[!\/\.]id$/iu', $cleanText)) {
     $chatType = ($peerId > 2000000000) ? 'Беседа' : 'Личные сообщения';
     $shortId  = ($peerId > 2000000000) ? ($peerId - 2000000000) : $peerId;
@@ -469,21 +486,284 @@ if (preg_match('/^[!\/\.]id$/iu', $cleanText)) {
     exit('ok');
 }
 
-// --- Бонус-команда /setchat (только для владельцев — привязывает текущую беседу без правки BotHost) ---
-if (isOwner($fromId) && preg_match('/^[!\/\.]setchat$/iu', $cleanText)) {
-    updateDb(function (array &$db) use ($peerId): void {
-        $db['order_chat_peer_id'] = $peerId;
-    });
-    sendNewMessage($peerId, "✅ Готово! Этот чат (peer_id: {$peerId}) установлен для приёма всех новых заявок из магазина.");
-    exit('ok');
+// 4.3. Команды управления (для владельцев бота — работают и в ЛС, и в беседах)
+if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|статус|status|рассылка|broadcast|интервал|interval|чат|chat|чаты|chats|триггеры|triggers|триггер|trigger|кд|cd|текст|text|превью|preview|тихийчас|quiet|заказы|orders|помощь|help)(?:\s+(.*))?$/isu', $cleanText, $m)) {
+    $cmd  = mb_strtolower($m[1]);
+    $args = trim((string)($m[2] ?? ''));
+
+    switch ($cmd) {
+        case 'setchat':
+            updateDb(function (array &$db) use ($peerId): void {
+                $db['order_chat_peer_id'] = $peerId;
+                // Отключаем рекламную рассылку в рабочей беседе заявок, чтобы не засорять чат
+                if ($peerId > 2000000000) {
+                    $db['chats'][(string)$peerId] = [
+                        'enabled'  => false,
+                        'added_at' => (int)($db['chats'][(string)$peerId]['added_at'] ?? time()),
+                    ];
+                }
+            });
+            sendNewMessage($peerId, "✅ Готово! Этот чат (peer_id: {$peerId}) установлен для приёма заявок из магазина.\n(Рекламная рассылка в этой рабочей беседе автоматически выключена; если нужна — включите командой !чат вкл)");
+            exit('ok');
+
+        case 'помощь':
+        case 'help':
+            sendNewMessage(
+                $peerId,
+                "⚙️ Команды управления ботом LUMINA:\n"
+                . "━━━━━━━━━━━━━━━━━━\n"
+                . "📢 Рассылка и триггеры:\n"
+                . "• !статус — состояние рассылки (каждые 30 мин), чаты и заказы\n"
+                . "• !рассылка вкл / выкл / сейчас\n"
+                . "• !интервал [минуты] — интервал рассылки (сейчас 30)\n"
+                . "• !чат вкл / выкл | !чаты — управление беседами\n"
+                . "• !триггеры | !триггер +фраза | !триггер -фраза\n"
+                . "• !кд [секунды] — задержка триггеров в беседе\n"
+                . "• !текст [новый / сброс] | !превью — текст рассылки\n"
+                . "• !тихийчас 23-08 (или выкл) — пауза рассылки ночью\n\n"
+                . "🛒 Заявки и магазин:\n"
+                . "• /id — узнать ID беседы | /setchat — привязать беседу заявок\n"
+                . "• !заказы — список активных и последних заявок"
+            );
+            exit('ok');
+
+        case 'статус':
+        case 'status':
+            $s = loadDb();
+            $totalChats = count($s['chats']);
+            $activeChats = count(array_filter($s['chats'], fn($c) => !empty($c['enabled'])));
+            $intMin = (int)round(((int)$s['broadcast_interval_sec']) / 60);
+            $lastTs = (int)($s['last_broadcast_at'] ?? 0);
+            $nextIn = $lastTs > 0 ? max(0, ($lastTs + (int)$s['broadcast_interval_sec']) - time()) : 0;
+            $nextMin = (int)ceil($nextIn / 60);
+            $onOff = !empty($s['broadcast_enabled']) ? '🟢 ВКЛЮЧЕНА' : '🔴 ВЫКЛЮЧЕНА';
+            $quiet = trim((string)($s['quiet_hours'] ?? ''));
+            $quietStr = $quiet !== '' ? $quiet . ' МСК' : 'выкл (24/7)';
+
+            $orders = array_values($s['orders'] ?? []);
+            $newCnt = count(array_filter($orders, fn($o) => ($o['status'] ?? '') === 'new'));
+            $wrkCnt = count(array_filter($orders, fn($o) => ($o['status'] ?? '') === 'in_progress'));
+            $donCnt = count(array_filter($orders, fn($o) => ($o['status'] ?? '') === 'done'));
+            $staffChat = getTargetOrderChatPeerId($s);
+            $staffStr = $staffChat > 0 ? (string)$staffChat : 'не задан (/setchat)';
+
+            sendNewMessage(
+                $peerId,
+                "📊 Статус бота LUMINA:\n"
+                . "━━━━━━━━━━━━━━━━━━\n"
+                . "📢 Авто-рассылка: {$onOff}\n"
+                . "⏱ Интервал: {$intMin} мин. (следующая через ~{$nextMin} мин.)\n"
+                . "🌙 Тихие часы: {$quietStr}\n"
+                . "💬 Активных бесед: {$activeChats} из {$totalChats}\n"
+                . "⚡ Триггеров: " . count($s['triggers']) . " (КД: {$s['trigger_cooldown_sec']} сек.)\n"
+                . "📈 Отправлено рассылок: " . (int)($s['stats']['broadcasts_sent'] ?? 0) . " | Триггеров: " . (int)($s['stats']['triggers_fired'] ?? 0) . "\n"
+                . "━━━━━━━━━━━━━━━━━━\n"
+                . "🛒 Заявки: 🆕 {$newCnt} | 🛠 {$wrkCnt} | ✅ {$donCnt}\n"
+                . "📥 Чат заявок: {$staffStr}"
+            );
+            exit('ok');
+
+        case 'рассылка':
+        case 'broadcast':
+            $sub = mb_strtolower($args);
+            if (in_array($sub, ['сейчас', 'now', 'старт', 'go'], true)) {
+                $res = runBroadcast(true);
+                sendNewMessage($peerId, "✅ Рассылка выполнена!\n📤 Отправлено: {$res['sent']} | Ошибок: {$res['failed']}");
+                exit('ok');
+            }
+            if (in_array($sub, ['вкл', 'on', '1'], true)) {
+                updateDb(function (array &$s): void { $s['broadcast_enabled'] = true; });
+                sendNewMessage($peerId, "🟢 Авто-рассылка ВКЛЮЧЕНА.");
+                exit('ok');
+            }
+            if (in_array($sub, ['выкл', 'off', '0'], true)) {
+                updateDb(function (array &$s): void { $s['broadcast_enabled'] = false; });
+                sendNewMessage($peerId, "🔴 Авто-рассылка ВЫКЛЮЧЕНА.");
+                exit('ok');
+            }
+            sendNewMessage($peerId, "⚠️ Использование: !рассылка вкл / выкл / сейчас");
+            exit('ok');
+
+        case 'интервал':
+        case 'interval':
+            $mins = (int)$args;
+            if ($mins < 5 || $mins > 1440) {
+                sendNewMessage($peerId, "⚠️ Укажите интервал в минутах от 5 до 1440. Пример: !интервал 30");
+                exit('ok');
+            }
+            updateDb(function (array &$s) use ($mins): void {
+                $s['broadcast_interval_sec'] = $mins * 60;
+            });
+            sendNewMessage($peerId, "⏱ Интервал авто-рассылки изменён на {$mins} мин.");
+            exit('ok');
+
+        case 'тихийчас':
+        case 'quiet':
+            $sub = mb_strtolower($args);
+            if (in_array($sub, ['выкл', 'off', '0', 'сброс'], true)) {
+                updateDb(function (array &$s): void { $s['quiet_hours'] = ''; });
+                sendNewMessage($peerId, "☀️ Тихие часы выключены — рассылка работает 24/7.");
+                exit('ok');
+            }
+            if (!preg_match('/^(\d{1,2})\s*-\s*(\d{1,2})$/', $args, $qm) || (int)$qm[1] > 23 || (int)$qm[2] > 23) {
+                sendNewMessage($peerId, "⚠️ Формат: !тихийчас 23-08 (или !тихийчас выкл)");
+                exit('ok');
+            }
+            $cleanRange = ((int)$qm[1]) . '-' . ((int)$qm[2]);
+            updateDb(function (array &$s) use ($cleanRange): void { $s['quiet_hours'] = $cleanRange; });
+            sendNewMessage($peerId, "🌙 Тихие часы установлены: {$cleanRange} по МСК (в это время рассылка на паузе).");
+            exit('ok');
+
+        case 'чат':
+        case 'chat':
+            if ($peerId <= 2000000000) {
+                sendNewMessage($peerId, "ℹ️ Команда работает внутри беседы.");
+                exit('ok');
+            }
+            $sub = mb_strtolower($args);
+            if (in_array($sub, ['вкл', 'on', '1'], true)) {
+                updateDb(function (array &$s) use ($peerId): void {
+                    $s['chats'][(string)$peerId] = ['enabled' => true, 'added_at' => time()];
+                });
+                sendNewMessage($peerId, "🟢 Рассылка в этой беседе ВКЛЮЧЕНА.");
+            } elseif (in_array($sub, ['выкл', 'off', '0'], true)) {
+                updateDb(function (array &$s) use ($peerId): void {
+                    $s['chats'][(string)$peerId] = ['enabled' => false, 'added_at' => time()];
+                });
+                sendNewMessage($peerId, "🔴 Рассылка в этой беседе ВЫКЛЮЧЕНА.");
+            } else {
+                sendNewMessage($peerId, "⚠️ Использование: !чат вкл / выкл");
+            }
+            exit('ok');
+
+        case 'чаты':
+        case 'chats':
+            $s = loadDb();
+            if (empty($s['chats'])) {
+                sendNewMessage($peerId, "💬 Бот ещё не добавлен ни в одну беседу.");
+                exit('ok');
+            }
+            $staffChat = getTargetOrderChatPeerId($s);
+            $lines = ["💬 Беседы бота (" . count($s['chats']) . "):"];
+            foreach ($s['chats'] as $pidStr => $c) {
+                $pidNum = (int)$pidStr;
+                $st = !empty($c['enabled']) ? '🟢' : '🔴';
+                $title = getChatTitle($pidNum);
+                $tag = ($pidNum === $staffChat) ? ' [чат заявок]' : '';
+                $lines[] = "{$st} {$title} ({$pidStr}){$tag}";
+            }
+            sendNewMessage($peerId, implode("\n", $lines));
+            exit('ok');
+
+        case 'триггеры':
+        case 'triggers':
+            $s = loadDb();
+            $list = implode(', ', array_map(fn($t) => "«{$t}»", $s['triggers']));
+            sendNewMessage($peerId, "⚡ Активные триггеры (" . count($s['triggers']) . "):\n{$list}\n\nДобавить: !триггер +фраза\nУдалить: !триггер -фраза");
+            exit('ok');
+
+        case 'триггер':
+        case 'trigger':
+            if (preg_match('/^\+\s*(.+)$/u', $args, $tm)) {
+                $phrase = mb_strtolower(trim($tm[1]));
+                if ($phrase !== '') {
+                    updateDb(function (array &$s) use ($phrase): void {
+                        if (!in_array($phrase, $s['triggers'], true)) {
+                            $s['triggers'][] = $phrase;
+                        }
+                    });
+                    sendNewMessage($peerId, "✅ Триггер «{$phrase}» добавлен.");
+                    exit('ok');
+                }
+            } elseif (preg_match('/^-\s*(.+)$/u', $args, $tm)) {
+                $phrase = mb_strtolower(trim($tm[1]));
+                updateDb(function (array &$s) use ($phrase): void {
+                    $s['triggers'] = array_values(array_filter(
+                        $s['triggers'],
+                        fn($t) => mb_strtolower((string)$t) !== $phrase
+                    ));
+                });
+                sendNewMessage($peerId, "🗑 Триггер «{$phrase}» удалён.");
+                exit('ok');
+            }
+            sendNewMessage($peerId, "⚠️ Формат:\n• !триггер +фраза\n• !триггер -фраза");
+            exit('ok');
+
+        case 'кд':
+        case 'cd':
+            $sec = (int)$args;
+            if ($sec < 5 || $sec > 3600) {
+                sendNewMessage($peerId, "⚠️ Укажите задержку в секундах от 5 до 3600. Пример: !кд 120");
+                exit('ok');
+            }
+            updateDb(function (array &$s) use ($sec): void {
+                $s['trigger_cooldown_sec'] = $sec;
+            });
+            sendNewMessage($peerId, "⏱ Задержка между ответами на триггеры установлена: {$sec} сек.");
+            exit('ok');
+
+        case 'текст':
+        case 'text':
+            if ($args === '') {
+                sendNewMessage($peerId, "⚠️ Использование: !текст [новый текст рассылки] или !текст сброс");
+                exit('ok');
+            }
+            $newText = (mb_strtolower($args) === 'сброс') ? DEFAULT_PROMO_TEXT : $args;
+            updateDb(function (array &$s) use ($newText): void {
+                $s['promo_text'] = $newText;
+            });
+            sendNewMessage($peerId, "✅ Текст рассылки и автоответа обновлён!");
+            exit('ok');
+
+        case 'превью':
+        case 'preview':
+            $s = loadDb();
+            sendNewMessage($peerId, (string)($s['promo_text'] ?? DEFAULT_PROMO_TEXT), getPromoKeyboard());
+            exit('ok');
+
+        case 'заказы':
+        case 'orders':
+            $s = loadDb();
+            $orders = array_values($s['orders'] ?? []);
+            if (empty($orders)) {
+                sendNewMessage($peerId, "📦 Заявок пока нет.");
+                exit('ok');
+            }
+            usort($orders, fn($a, $b) => (int)($b['id'] ?? 0) <=> (int)($a['id'] ?? 0));
+            $last = array_slice($orders, 0, 10);
+            $icons = ['new' => '🆕', 'in_progress' => '🛠', 'done' => '✅', 'rejected' => '❌'];
+            $lines = ["📦 Последние заявки (" . count($orders) . " всего):"];
+            foreach ($last as $o) {
+                $ic = $icons[$o['status'] ?? 'new'] ?? '🆕';
+                $lines[] = "{$ic} #{$o['id']} {$o['service_emoji']} {$o['service_title']} — [id{$o['user_id']}|{$o['user_name']}]";
+            }
+            sendNewMessage($peerId, implode("\n", $lines));
+            exit('ok');
+    }
 }
 
-// Дальше обрабатываем только ЛС сообщества (в беседах обычные сообщения игнорируем)
+// 4.4. Если сообщение пришло из БЕСЕДЫ — проверяем триггеры (кроме чата заявок, чтобы не спамить себе)
 if ($peerId > 2000000000) {
+    $state = loadDb();
+    if ($text !== '' && getTargetOrderChatPeerId($state) !== $peerId) {
+        $matched = matchTriggerPhrase($text, (array)($state['triggers'] ?? DEFAULT_TRIGGERS));
+        if ($matched !== null) {
+            $cdSec = (int)($state['trigger_cooldown_sec'] ?? DEFAULT_TRIGGER_COOLDOWN_SEC);
+            if (!isTriggerOnCooldown($peerId, $cdSec)) {
+                markTriggerCooldown($peerId);
+                $promo = (string)($state['promo_text'] ?? DEFAULT_PROMO_TEXT);
+                replyToMessage($peerId, $cmid, $promo, getPromoKeyboard());
+                updateDb(function (array &$s): void {
+                    $s['stats']['triggers_fired'] = (int)($s['stats']['triggers_fired'] ?? 0) + 1;
+                });
+                file_put_contents('php://stderr', "[TRIGGER] peer={$peerId} from={$fromId} matched=\"{$matched}\"" . PHP_EOL);
+            }
+        }
+    }
     exit('ok');
 }
 
-// Проверяем payload кнопки «Магазин» / «Начать»
+// 4.5. ЛС СООБЩЕСТВА: Магазин и оформление заказа
 $payloadCmd = '';
 if (!empty($msg['payload'])) {
     $pl = json_decode((string)$msg['payload'], true);
@@ -492,19 +772,17 @@ if (!empty($msg['payload'])) {
     }
 }
 
-// Кнопка «Магазин» или приветствие «Начать»
 if (
     $payloadCmd === 'shop'
     || $payloadCmd === 'start'
-    || preg_match('/^(?:🛒\s*)?(магазин|shop|каталог|услуги|начать|start|меню)$/iu', $cleanText)
+    || preg_match('/^(?:🛒\s*)?(магазин|shop|каталог|услуги|начать|start|меню|привет)$/iu', $cleanText)
 ) {
     clearUserSession($fromId);
 
-    // Если нажали «Начать» — сначала прикрепляем постоянную нижнюю кнопку «🛒 Магазин»
-    if ($payloadCmd === 'start' || preg_match('/^(начать|start)$/iu', $cleanText)) {
+    if ($payloadCmd === 'start' || preg_match('/^(начать|start|привет)$/iu', $cleanText)) {
         sendNewMessage(
             $peerId,
-            "👋 Добро пожаловать! Нажмите кнопку «🛒 Магазин» ниже или выберите услугу прямо сейчас:",
+            "👋 Добро пожаловать в LUMINA! Нажмите кнопку «🛒 Магазин» ниже или выберите нужную услугу прямо сейчас:",
             getBottomMenuKeyboard()
         );
     }
@@ -513,7 +791,7 @@ if (
     exit('ok');
 }
 
-// Если пользователь находится на шаге ввода «откуда узнал / кто привёл»
+// Шаг ввода «откуда узнал / кто привёл»
 $sess = getUserSession($fromId);
 if (is_array($sess) && ($sess['step'] ?? '') === 'wait_referral' && $cleanText !== '') {
     $serviceKey = (string)($sess['service_key'] ?? '');
@@ -522,7 +800,7 @@ if (is_array($sess) && ($sess['step'] ?? '') === 'wait_referral' && $cleanText !
     exit('ok');
 }
 
-// Если пользователь написал что-то другое в ЛС — ненавязчиво даём кнопку «Магазин»
+// Подсказка кнопки «Магазин» на произвольное сообщение в ЛС
 sendNewMessage(
     $peerId,
     "Чтобы выбрать услугу и оформить заказ, нажмите кнопку «🛒 Магазин» 👇",

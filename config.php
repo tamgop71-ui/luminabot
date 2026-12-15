@@ -11,10 +11,10 @@ define('VK_SECRET_KEY', trim((string)(getenv('VK_SECRET_KEY') ?: '')));
 // ID беседы для заявок (узнаётся командой /id в нужной беседе, например 2000000001)
 define('ORDER_CHAT_PEER_ID', (int)(getenv('ORDER_CHAT_PEER_ID') ?: 0));
 
-// Ссылка на тему/раздел отзывов (можно поменять в переменных BotHost)
-define('REVIEWS_URL', trim((string)(getenv('REVIEWS_URL') ?: 'https://vk.com/club243796188')));
+// Ссылка на тему/раздел отзывов
+define('REVIEWS_URL', trim((string)(getenv('REVIEWS_URL') ?: 'https://m.vk.ru/club243796188')));
 
-// Владельцы бота (могут использовать /setchat и управлять заказами в любом чате)
+// Владельцы бота
 $envOwners = trim((string)(getenv('OWNER_VK_ID') ?: '831772755,749573883'));
 $ownerIds = array_values(array_unique(array_filter(
     array_map('intval', preg_split('/[\s,;]+/', $envOwners)),
@@ -25,12 +25,85 @@ if (empty($ownerIds)) {
 }
 define('BOT_OWNER_IDS', $ownerIds);
 
+// Интервал авто-рассылки по умолчанию: 30 минут = 1800 секунд
+define('DEFAULT_BROADCAST_INTERVAL_SEC', max(60, (int)(getenv('BROADCAST_INTERVAL_SEC') ?: 1800)));
+// Анти-спам задержка на срабатывание триггера в одном чате (секунд)
+define('DEFAULT_TRIGGER_COOLDOWN_SEC', max(5, (int)(getenv('TRIGGER_COOLDOWN_SEC') ?: 120)));
+
 define('DATA_DIR', '/app/data');
 if (!is_dir(DATA_DIR)) {
     @mkdir(DATA_DIR, 0777, true);
 }
 
-// Каталог услуг магазина
+// Промо-текст рассылки и автоответа на триггеры
+define('DEFAULT_PROMO_TEXT', <<<'TXT'
+Запусти современный форум уже сегодня вместе с LUMINA 🚀
+
+Качественный внешний вид и удобный функционал — лицо любого проекта. Мы берем на себя всю техническую рутину и дизайн по максимально доступным ценам.
+
+Что мы предлагаем:
+
+💎 Создание форума под ключ — 100 руб. (установка, базовая настройка, готовность к работе)
+
+🎨 Стиль на заказ — 150 руб. (современный дизайн под тематику твоего проекта)
+
+⚙️ Плагин на заказ — 200 руб. (нужный функционал, которого нет в паблике)
+
+Дополнительная помощь — 50 руб.:
+
+— Настройка прав, разделов и категорий с нуля;
+
+— Создание стильных красок (ролей) для администрации и игроков/пользователей;
+
+— Помощь в доработке и настройке уже существующего форума.
+
+Не трать время на сложные мануалы — доверь работу нам.
+
+👉 Ждем тебя в ЛС сообщества для обсуждения заказа!
+
+сообщество-
+https://m.vk.ru/club243796188
+
+ТГК:
+https://t.me/luminaforum
+TXT
+);
+
+// Триггер-фразы в беседах (на них бот отвечает reply с промо-постом)
+define('DEFAULT_TRIGGERS', [
+    'сделать форум',
+    'куплю форум',
+    'купить форум',
+    'разработать форум',
+    'ищу форум',
+    'нужен форум',
+    'создать форум',
+    'заказать форум',
+    'сделает форум',
+    'сделайте форум',
+    'форум под ключ',
+    'форум сделать',
+    'настроить форум',
+    'настройка форума',
+    'помощь с форумом',
+    'стиль форума',
+    'стиль для форума',
+    'стиль на форум',
+    'дизайн форума',
+    'краски для форума',
+    'краски на форум',
+    'разработчик форума',
+    'плагин',
+    'нужен плагин',
+    'сделать плагин',
+    'написать плагин',
+    'куплю плагин',
+    'ищу плагин',
+    'xenforo',
+    'ксенфоро',
+]);
+
+// Каталог услуг магазина в ЛС сообщества
 define('SHOP_SERVICES', [
     'forum' => [
         'title'       => 'Форум',
@@ -95,6 +168,21 @@ function makeInlineKeyboard(array $rows): string {
         }
     }
     return json_encode(['inline' => true, 'buttons' => $vkRows], JSON_UNESCAPED_UNICODE);
+}
+
+/**
+ * Inline-кнопки под постом рассылки и автоответом на триггеры в беседах
+ */
+function getPromoKeyboard(): string {
+    return makeInlineKeyboard([
+        [
+            ['type' => 'open_link', 'link' => 'https://vk.me/club243796188', 'label' => '🛒 Заказать в ЛС'],
+        ],
+        [
+            ['type' => 'open_link', 'link' => 'https://m.vk.ru/club243796188', 'label' => '💬 Сообщество ВК'],
+            ['type' => 'open_link', 'link' => 'https://t.me/luminaforum', 'label' => '📢 Наш ТГК'],
+        ],
+    ]);
 }
 
 /**
@@ -187,7 +275,7 @@ function answerCallbackEvent(string $eventId, int $userId, int $peerId, string $
     vkApi('messages.sendMessageEventAnswer', $params);
 }
 
-function sendNewMessage(int $peerId, string $text, ?string $keyboard = null): array {
+function sendNewMessage(int $peerId, string $text, ?string $keyboard = null, array $extra = []): array {
     $params = [
         'peer_ids'         => (string)$peerId,
         'message'          => $text,
@@ -197,9 +285,24 @@ function sendNewMessage(int $peerId, string $text, ?string $keyboard = null): ar
     if ($keyboard !== null) {
         $params['keyboard'] = $keyboard;
     }
+    foreach ($extra as $k => $v) {
+        $params[$k] = $v;
+    }
     $res = vkApi('messages.send', $params);
     $cmid = (int)($res['response'][0]['conversation_message_id'] ?? 0);
     return ['cmid' => $cmid, 'raw' => $res];
+}
+
+function replyToMessage(int $peerId, int $cmid, string $text, ?string $keyboard = null): array {
+    $extra = [];
+    if ($cmid > 0) {
+        $extra['forward'] = json_encode([
+            'peer_id'                  => $peerId,
+            'conversation_message_ids' => [$cmid],
+            'is_reply'                 => true,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+    return sendNewMessage($peerId, $text, $keyboard, $extra);
 }
 
 function editMessage(int $peerId, int $cmid, string $text, ?string $keyboard = null): bool {
@@ -224,4 +327,10 @@ function getVkUserName(int $vkId): string {
         return trim((string)$u['first_name'] . ' ' . (string)($u['last_name'] ?? ''));
     }
     return "id{$vkId}";
+}
+
+function getChatTitle(int $peerId): string {
+    $res = vkApi('messages.getConversationsById', ['peer_ids' => (string)$peerId]);
+    $title = trim((string)($res['response']['items'][0]['chat_settings']['title'] ?? ''));
+    return $title !== '' ? $title : ('Беседа #' . ($peerId - 2000000000));
 }
