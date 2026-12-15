@@ -17,8 +17,9 @@ function getDefaultDbState(): array {
             if ($pid > 0 && $pid < 2000000000) $pid += 2000000000;
             if ($pid > 2000000000 && $pid !== ORDER_CHAT_PEER_ID) {
                 $chats[(string)$pid] = [
-                    'enabled'  => true,
-                    'added_at' => time(),
+                    'enabled'      => true,
+                    'added_at'     => time(),
+                    'last_user_at' => time(),
                 ];
             }
         }
@@ -31,13 +32,16 @@ function getDefaultDbState(): array {
         'sessions'               => [],
         'orders'                 => [],
 
-        // Авторассылка (каждые 30 мин = 1800 сек) и триггеры
+        // Авторассылка по очереди (0 = услуги, 1 = набор медиа) каждые 30 мин
         'broadcast_enabled'      => true,
         'broadcast_interval_sec' => DEFAULT_BROADCAST_INTERVAL_SEC,
+        'broadcast_index'        => 0,
         'last_broadcast_at'      => 0,
+        'skip_inactive_chats'    => false,
         'trigger_cooldown_sec'   => DEFAULT_TRIGGER_COOLDOWN_SEC,
-        'quiet_hours'            => '', // например "23-08" (пусто = 24/7)
+        'quiet_hours'            => '',
         'promo_text'             => DEFAULT_PROMO_TEXT,
+        'media_text'             => DEFAULT_MEDIA_TEXT,
         'triggers'               => DEFAULT_TRIGGERS,
         'chats'                  => $chats,
         'stats'                  => [
@@ -122,26 +126,39 @@ function clearUserSession(int $vkId): void {
 }
 
 // ==========================================================
-// БЕСЕДЫ, ТРИГГЕРЫ И РАССЫЛКА
+// БЕСЕДЫ, ТРИГГЕРЫ И ОЧЕРЕДЬ РАССЫЛКИ
 // ==========================================================
 
-function registerChatIfNew(int $peerId): void {
+function registerChatIfNew(int $peerId, bool $userSpoke = false): void {
     if ($peerId <= 2000000000) return;
     $state = loadDb();
     $key = (string)$peerId;
-    if (isset($state['chats'][$key])) return;
 
-    // Если это рабочая беседа для приёма заявок — не включаем в ней рекламную рассылку автоматически
-    $isStaffChat = (getTargetOrderChatPeerId($state) === $peerId);
+    if (!isset($state['chats'][$key])) {
+        $isStaffChat = (getTargetOrderChatPeerId($state) === $peerId);
+        updateDb(function (array &$s) use ($key, $isStaffChat): void {
+            if (!isset($s['chats'][$key])) {
+                $s['chats'][$key] = [
+                    'enabled'      => !$isStaffChat,
+                    'added_at'     => time(),
+                    'last_user_at' => time(),
+                ];
+            }
+        });
+        return;
+    }
 
-    updateDb(function (array &$s) use ($key, $isStaffChat): void {
-        if (!isset($s['chats'][$key])) {
-            $s['chats'][$key] = [
-                'enabled'  => !$isStaffChat,
-                'added_at' => time(),
-            ];
+    if ($userSpoke) {
+        // Обновляем отметку активности участников (не чаще раза в 60 сек, чтобы не дёргать диск)
+        $lastAct = (int)($state['chats'][$key]['last_user_at'] ?? 0);
+        if ((time() - $lastAct) > 60) {
+            updateDb(function (array &$s) use ($key): void {
+                if (isset($s['chats'][$key])) {
+                    $s['chats'][$key]['last_user_at'] = time();
+                }
+            });
         }
-    });
+    }
 }
 
 function removeChatFromState(int $peerId): void {
@@ -193,9 +210,6 @@ function markTriggerCooldown(int $peerId): void {
     @file_put_contents("/tmp/lumina_cd_{$peerId}.txt", (string)time());
 }
 
-/**
- * Проверка ночного режима (например "23-08" по МСК)
- */
 function isQuietHoursNow(string $range): bool {
     $range = trim($range);
     if (!preg_match('/^(\d{1,2})\s*-\s*(\d{1,2})$/', $range, $m)) {
@@ -214,24 +228,70 @@ function isQuietHoursNow(string $range): bool {
 }
 
 /**
- * Рассылка промо-сообщения LUMINA во все активные беседы
+ * Рассылка по беседам:
+ * $mode:
+ *  - 'auto'    : чередует Пост №1 (услуги) и Пост №2 (набор медиа) каждые 30 минут по активным беседам
+ *  - 'services': принудительно отправляет Пост №1 (услуги) в активные беседы
+ *  - 'media'   : принудительно отправляет Пост №2 (набор медиа) в активные беседы
+ *  - 'all'     : отправляет во ВСЕ беседы (включая выключенные, кроме чата заявок). Если задан $customText — шлёт его!
  */
-function runBroadcast(bool $manual = false): array {
+function runBroadcast(bool $manual = false, string $mode = 'auto', string $customText = ''): array {
     $state = loadDb();
     $chats = $state['chats'] ?? [];
-    $promo = (string)($state['promo_text'] ?? DEFAULT_PROMO_TEXT);
-    $kb    = getPromoKeyboard();
+    $staffPeerId = getTargetOrderChatPeerId($state);
+    $lastBroadcastAt = (int)($state['last_broadcast_at'] ?? 0);
+    $skipInactive = !empty($state['skip_inactive_chats']);
+
+    $idx = ((int)($state['broadcast_index'] ?? 0)) % 2;
+    $postLabel = '';
+    $kb = null;
+    $advanceQueue = false;
+
+    if ($mode === 'all' && trim($customText) !== '') {
+        $textToSend = trim($customText);
+        $postLabel  = 'Свой текст (!рассылка all)';
+        $kb         = getPromoKeyboard();
+    } elseif ($mode === 'media' || ($mode === 'auto' && $idx === 1) || ($mode === 'all' && $idx === 1)) {
+        $textToSend   = (string)($state['media_text'] ?? DEFAULT_MEDIA_TEXT);
+        $postLabel    = 'Пост №2 (Набор медиа)';
+        $kb           = getMediaPromoKeyboard();
+        $advanceQueue = ($mode === 'auto' || ($mode === 'all' && trim($customText) === ''));
+    } else {
+        $textToSend   = (string)($state['promo_text'] ?? DEFAULT_PROMO_TEXT);
+        $postLabel    = 'Пост №1 (Услуги LUMINA)';
+        $kb           = getPromoKeyboard();
+        $advanceQueue = ($mode === 'auto' || ($mode === 'all' && trim($customText) === ''));
+    }
 
     $sent = 0;
     $failed = 0;
+    $skipped = 0;
     $disabledPeers = [];
 
     foreach ($chats as $pidStr => $info) {
-        if (empty($info['enabled'])) continue;
         $pid = (int)$pidStr;
         if ($pid <= 2000000000) continue;
 
-        $res = sendNewMessage($pid, $promo, $kb);
+        // Рабочий чат заявок не засоряем рекламной рассылкой
+        if ($staffPeerId > 0 && $pid === $staffPeerId) {
+            continue;
+        }
+
+        // В режиме 'all' игнорируем флаг enabled=false и шлём во ВСЕ беседы!
+        if ($mode !== 'all' && empty($info['enabled'])) {
+            continue;
+        }
+
+        // Антиспам пустых бесед (только для автоматической фоновой рассылки)
+        if (!$manual && $mode === 'auto' && $skipInactive && $lastBroadcastAt > 0) {
+            $lastUserAt = (int)($info['last_user_at'] ?? 0);
+            if ($lastUserAt < $lastBroadcastAt) {
+                $skipped++;
+                continue;
+            }
+        }
+
+        $res = sendNewMessage($pid, $textToSend, $kb);
         $raw = $res['raw'] ?? [];
         if (empty($raw['error'])) {
             $sent++;
@@ -246,9 +306,12 @@ function runBroadcast(bool $manual = false): array {
         usleep(120000);
     }
 
-    updateDb(function (array &$s) use ($sent, $disabledPeers): void {
+    updateDb(function (array &$s) use ($sent, $disabledPeers, $advanceQueue, $idx): void {
         $s['last_broadcast_at'] = time();
         $s['stats']['broadcasts_sent'] = (int)($s['stats']['broadcasts_sent'] ?? 0) + $sent;
+        if ($advanceQueue) {
+            $s['broadcast_index'] = ($idx + 1) % 2;
+        }
         foreach ($disabledPeers as $dp) {
             if (isset($s['chats'][$dp])) {
                 $s['chats'][$dp]['enabled'] = false;
@@ -256,6 +319,12 @@ function runBroadcast(bool $manual = false): array {
         }
     });
 
-    file_put_contents('php://stderr', "[BROADCAST] manual=" . ($manual ? '1' : '0') . " sent={$sent} failed={$failed}" . PHP_EOL);
-    return ['sent' => $sent, 'failed' => $failed, 'disabled' => count($disabledPeers)];
+    file_put_contents('php://stderr', "[BROADCAST] mode={$mode} post=\"{$postLabel}\" sent={$sent} skipped={$skipped} failed={$failed}" . PHP_EOL);
+    return [
+        'sent'       => $sent,
+        'failed'     => $failed,
+        'skipped'    => $skipped,
+        'disabled'   => count($disabledPeers),
+        'post_label' => $postLabel,
+    ];
 }

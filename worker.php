@@ -4,7 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/storage.php';
 
-file_put_contents('php://stderr', "[LUMINA WORKER] Started (interval=" . DEFAULT_BROADCAST_INTERVAL_SEC . "s / 30 min)." . PHP_EOL);
+file_put_contents('php://stderr', "[LUMINA WORKER] Started (interval=" . DEFAULT_BROADCAST_INTERVAL_SEC . "s / 30 min queue: Services <-> Media)." . PHP_EOL);
 
 while (true) {
     @file_put_contents('/tmp/worker_hb.txt', (string)time());
@@ -20,7 +20,7 @@ while (true) {
             if (!isQuietHoursNow($quiet)) {
                 if ($lastSent === 0) {
                     if ((string)(getenv('BROADCAST_ON_START') ?: '1') === '1') {
-                        runBroadcast(false);
+                        runBroadcast(false, 'auto');
                     } else {
                         updateDb(function (array &$s) use ($now): void {
                             if ((int)($s['last_broadcast_at'] ?? 0) === 0) {
@@ -29,7 +29,7 @@ while (true) {
                         });
                     }
                 } elseif (($now - $lastSent) >= $interval) {
-                    runBroadcast(false);
+                    runBroadcast(false, 'auto');
                 }
             }
         }
