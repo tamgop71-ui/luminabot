@@ -31,8 +31,15 @@ function getDefaultDbState(): array {
         'next_order_id'          => 1,
         'sessions'               => [],
         'orders'                 => [],
-        'subscriptions'          => [], // user_id => ['user_id', 'user_name', 'plan', 'price_rub', 'started_at', 'expires_at', 'reminded']
+        'subscriptions'          => [],
         'payment_details'        => DEFAULT_PAYMENT_DETAILS,
+
+        // Система отзывов и бонусных промокодов
+        'next_review_id'         => 1,
+        'reviews'                => [],
+        'reviews_topic_id'       => REVIEWS_TOPIC_ID,
+        'review_bonus_percent'   => DEFAULT_REVIEW_BONUS_PERCENT,
+        'user_bonuses'           => [],
 
         // Партнёрская программа (?ref=) для медиа
         'partners'               => [],
@@ -137,9 +144,6 @@ function clearUserSession(int $vkId): void {
     });
 }
 
-/**
- * Поиск последней незакрытой заявки клиента (для авто-пересылки его ответов в беседу персонала)
- */
 function findLatestActiveOrderForUser(int $userId, ?array $db = null): ?array {
     $db = $db ?? loadDb();
     $latest = null;
@@ -152,6 +156,160 @@ function findLatestActiveOrderForUser(int $userId, ?array $db = null): ?array {
         }
     }
     return $latest;
+}
+
+// ==========================================================
+// СИСТЕМА ОТЗЫВОВ, МОДЕРАЦИИ, АВТО-ПУБЛИКАЦИИ И БОНУСОВ
+// ==========================================================
+
+function getApprovedReviews(?array $db = null, string $filterServiceTitle = ''): array {
+    $db = $db ?? loadDb();
+    $list = [];
+    foreach (($db['reviews'] ?? []) as $r) {
+        if (!is_array($r)) continue;
+        if ((string)($r['status'] ?? '') !== 'approved') continue;
+        if ($filterServiceTitle !== '' && mb_strtolower((string)($r['service_title'] ?? '')) !== mb_strtolower($filterServiceTitle)) {
+            continue;
+        }
+        $list[] = $r;
+    }
+    usort($list, fn($a, $b) => (int)($b['id'] ?? 0) <=> (int)($a['id'] ?? 0));
+    return $list;
+}
+
+function getReviewsSummary(?array $db = null): array {
+    $db = $db ?? loadDb();
+    $approved = getApprovedReviews($db);
+    $count = count($approved);
+    if ($count === 0) {
+        return ['count' => 0, 'avg' => 5.0, 'latest' => []];
+    }
+    $sum = 0;
+    foreach ($approved as $r) {
+        $sum += max(1, min(5, (int)($r['stars'] ?? 5)));
+    }
+    return [
+        'count'  => $count,
+        'avg'    => round($sum / $count, 2),
+        'latest' => array_slice($approved, 0, 5),
+    ];
+}
+
+function getActiveUserBonus(int $userId, ?array $db = null): ?array {
+    $db = $db ?? loadDb();
+    $b = $db['user_bonuses'][(string)$userId] ?? null;
+    if (!is_array($b) || !empty($b['used'])) {
+        return null;
+    }
+    return $b;
+}
+
+function grantReviewBonusToUser(int $userId, int $reviewId): array {
+    $db = loadDb();
+    $pct = max(5, min(90, (int)($db['review_bonus_percent'] ?? DEFAULT_REVIEW_BONUS_PERCENT)));
+    $code = 'LUMINA' . $pct . '-' . strtoupper(bin2hex(random_bytes(2)));
+
+    $bonus = [
+        'code'          => $code,
+        'percent'       => $pct,
+        'review_id'     => $reviewId,
+        'created_at'    => time(),
+        'used'          => false,
+        'used_order_id' => 0,
+    ];
+
+    updateDb(function (array &$st) use ($userId, $bonus): void {
+        $st['user_bonuses'][(string)$userId] = $bonus;
+    });
+
+    return $bonus;
+}
+
+function consumeUserBonusForOrder(int $userId, int $orderId): ?array {
+    $active = getActiveUserBonus($userId);
+    if (!is_array($active)) {
+        return null;
+    }
+    updateDb(function (array &$st) use ($userId, $orderId): void {
+        $k = (string)$userId;
+        if (isset($st['user_bonuses'][$k])) {
+            $st['user_bonuses'][$k]['used'] = true;
+            $st['user_bonuses'][$k]['used_order_id'] = $orderId;
+            $st['user_bonuses'][$k]['used_at'] = time();
+        }
+    });
+    return $active;
+}
+
+function publishReviewExternally(array $review, array $db): array {
+    $topicId = (int)($db['reviews_topic_id'] ?? REVIEWS_TOPIC_ID);
+    $oid     = (int)($review['order_id'] ?? 0);
+    $stars   = (int)($review['stars'] ?? 5);
+    $srv     = (string)($review['service_title'] ?? 'Услуга LUMINA');
+    $uName   = (string)($review['user_name'] ?? 'Клиент');
+    $uid     = (int)($review['user_id'] ?? 0);
+    $body    = (string)($review['text'] ?? '');
+
+    $vkPostText = "✅ Подтверждённый заказ #{$oid} — {$srv}\n"
+                . "⭐ Оценка: {$stars}/5\n"
+                . "👤 Клиент: [id{$uid}|{$uName}]\n\n"
+                . "«{$body}»";
+
+    $vkNote = 'не настроена тема (!отзывы тема <id>)';
+    $commentId = 0;
+
+    if ($topicId > 0) {
+        $params = [
+            'group_id' => VK_GROUP_ID,
+            'topic_id' => $topicId,
+            'message'  => $vkPostText,
+            'guid'     => 'lumina_rev_' . $review['id'],
+        ];
+        if (VK_REVIEWS_USER_TOKEN !== '') {
+            $params['from_group'] = 1;
+            $res = vkApi('board.createComment', $params, VK_REVIEWS_USER_TOKEN);
+        } else {
+            $res = vkApi('board.createComment', $params);
+        }
+
+        if (!empty($res['response'])) {
+            $commentId = (int)$res['response'];
+            $vkNote = "опубликовано в тему ВК (#{$commentId})";
+        } else {
+            $errMsg = (string)($res['error']['error_msg'] ?? 'ошибка VK API');
+            $vkNote = "ошибка ВК ({$errMsg})";
+            file_put_contents('php://stderr', "[REVIEW VK PUB ERR] " . $errMsg . PHP_EOL);
+        }
+    }
+
+    $tgNote = '';
+    if (TG_BOT_TOKEN !== '' && TG_CHAT_ID !== '') {
+        $tgText = "✅ Подтверждённый заказ #{$oid} — {$srv}\n"
+                . "⭐ Оценка: {$stars}/5\n"
+                . "👤 Клиент: {$uName}\n\n"
+                . "«{$body}»";
+        $ch = curl_init('https://api.telegram.org/bot' . TG_BOT_TOKEN . '/sendMessage');
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => http_build_query([
+                'chat_id' => TG_CHAT_ID,
+                'text'    => $tgText,
+            ]),
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 4,
+            CURLOPT_TIMEOUT        => 8,
+            CURLOPT_NOSIGNAL       => 1,
+        ]);
+        $tgRaw = curl_exec($ch);
+        curl_close($ch);
+        $tgDec = is_string($tgRaw) ? json_decode($tgRaw, true) : null;
+        $tgNote = !empty($tgDec['ok']) ? ' + ТГК' : '';
+    }
+
+    return [
+        'comment_id' => $commentId,
+        'note'       => $vkNote . $tgNote,
+    ];
 }
 
 // ==========================================================
@@ -191,7 +349,6 @@ function processSubscriptionReminders(): void {
     foreach ($subs as $k => $sub) {
         if (!is_array($sub) || !empty($sub['reminded'])) continue;
         $exp = (int)($sub['expires_at'] ?? 0);
-        // Напоминаем за 3 дня (259200 сек) до окончания 30-дневного периода
         if ($exp > $now && ($exp - $now) <= 259200) {
             $toRemind[$k] = $sub;
         }
@@ -345,14 +502,9 @@ function rewardPartnerForCompletedOrder(string $partnerCode, array $order): ?arr
 }
 
 // ==========================================================
-// ИСПРАВЛЕННЫЙ МЯГКИЙ АВТО-ДОЖИМ (БРОШЕННЫЕ ПРОСМОТРЫ МАГАЗИНА)
+// МЯГКИЙ АВТО-ДОЖИМ (С ПОДДЕРЖКОЙ СВЕЖИХ ОТЗЫВОВ ПО КАТЕГОРИИ)
 // ==========================================================
 
-/**
- * Фиксирует заход пользователя в магазин / просмотр услуги.
- * При новом открытии витрины сбрасывает nudged=false и ordered=false,
- * чтобы повторный визит (в том числе при тесте!) корректно ставился в очередь дожима.
- */
 function recordShopVisit(int $userId, string $serviceTitle = '', bool $resetCycle = false): void {
     if ($userId <= 0 || $userId > 2000000000) return;
 
@@ -373,7 +525,6 @@ function recordShopVisit(int $userId, string $serviceTitle = '', bool $resetCycl
             return;
         }
 
-        // Если дожим уже был отправлен ранее, а пользователь вернулся в магазин — запускаем новый цикл
         if (!empty($cur['nudged'])) {
             $db['shop_funnels'][$k]['nudged'] = false;
         }
@@ -397,13 +548,23 @@ function markShopOrdered(int $userId): void {
     });
 }
 
-function buildNudgeMessageText(string $lastService = ''): string {
+function buildNudgeMessageText(string $lastService = '', ?array $db = null): string {
+    $db = $db ?? loadDb();
     $catHint = ($lastService !== '')
         ? "Вы недавно заглядывали в раздел «{$lastService}» в нашем магазине LUMINA 👋\n\n"
         : "Вы недавно заглядывали в магазин LUMINA 👋\n\n";
 
+    $reviewBlock = '';
+    $catReviews = ($lastService !== '') ? getApprovedReviews($db, $lastService) : [];
+    $chosen = !empty($catReviews) ? $catReviews[0] : (getApprovedReviews($db)[0] ?? null);
+    if (is_array($chosen) && (int)($chosen['stars'] ?? 5) >= 4) {
+        $snippet = mb_substr((string)$chosen['text'], 0, 140);
+        $reviewBlock = "\n\n💬 Свежий отзыв клиента ({$chosen['service_title']}, ⭐ {$chosen['stars']}/5):\n"
+                     . "«{$snippet}» — {$chosen['user_name']}";
+    }
+
     return $catHint
-         . "Если остались вопросы или не уверены, что именно выбрать — просто напишите сюда! Подскажем оптимальный вариант под ваш движок (XenForo, IPS и др.) и заранее рассчитаем точную стоимость вашей задачи.\n\n"
+         . "Если остались вопросы или не уверены, что именно выбрать — просто напишите сюда! Подскажем оптимальный вариант под ваш движок (XenForo, IPS и др.) и заранее рассчитаем точную стоимость вашей задачи.{$reviewBlock}\n\n"
          . "Можете описать задачу своими словами кнопкой ниже 👇";
 }
 
@@ -413,6 +574,7 @@ function getNudgeKeyboard(): string {
             ['label' => '✍️ Описать задачу / узнать цену', 'payload' => ['act' => 'custom_order'], 'color' => 'positive'],
         ],
         [
+            ['label' => '⭐ Отзывы клиентов', 'payload' => ['act' => 'reviews_view'], 'color' => 'secondary'],
             ['label' => '🛒 Открыть магазин', 'payload' => ['act' => 'catalog'], 'color' => 'primary'],
         ],
     ]);
@@ -435,7 +597,6 @@ function processShopNudges(): int {
         if (!is_array($f)) continue;
         if (!empty($f['ordered']) || !empty($f['nudged'])) continue;
         $lastAct = (int)($f['last_activity_at'] ?? 0);
-        // Отправляем, если прошло >= delay секунд (и не старше 48 часов)
         if ($lastAct > 0 && ($now - $lastAct) >= $delay && ($now - $lastAct) <= 172800) {
             $due[$uKey] = $f;
         }
@@ -455,7 +616,7 @@ function processShopNudges(): int {
             continue;
         }
         $lastSrv = (string)($f['last_service_title'] ?? '');
-        $res = sendNewMessage($uid, buildNudgeMessageText($lastSrv), getNudgeKeyboard());
+        $res = sendNewMessage($uid, buildNudgeMessageText($lastSrv, $state), getNudgeKeyboard());
         $raw = $res['raw'] ?? [];
         if (empty($raw['error'])) {
             $sentCount++;

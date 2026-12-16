@@ -4,7 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/storage.php';
 
-file_put_contents('php://stderr', "[LUMINA WORKER v9] Started (broadcast=" . DEFAULT_BROADCAST_INTERVAL_SEC . "s, nudge=" . DEFAULT_NUDGE_DELAY_SEC . "s)." . PHP_EOL);
+file_put_contents('php://stderr', "[LUMINA WORKER v10] Started (broadcast=" . DEFAULT_BROADCAST_INTERVAL_SEC . "s, nudge=" . DEFAULT_NUDGE_DELAY_SEC . "s)." . PHP_EOL);
 
 while (true) {
     @file_put_contents('/tmp/worker_hb.txt', (string)time());

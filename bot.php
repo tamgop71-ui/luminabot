@@ -16,7 +16,7 @@ if ($path === '/health' || $path === '/ping') {
 $rawInput = (string)file_get_contents('php://input');
 if ($rawInput === '') {
     http_response_code(200);
-    exit('LUMINA Bot v9 (Staff Quick Templates + 24/7 Support Sub + Nudge Fix + Auto-Ref) is running.');
+    exit('LUMINA Bot v10 (Reviews System + Staff Templates + 24/7 Sub + Nudge + Auto-Ref) is running.');
 }
 
 $data = json_decode($rawInput, true);
@@ -37,7 +37,7 @@ if (VK_SECRET_KEY !== '' && (($data['secret'] ?? '') !== VK_SECRET_KEY)) {
 }
 
 // ==========================================================
-// КЛАВИАТУРЫ И КАРТОЧКИ МАГАЗИНА И КАБИНЕТА МЕДИА
+// КЛАВИАТУРЫ И КАРТОЧКИ МАГАЗИНА, ОТЗЫВОВ И КАБИНЕТА МЕДИА
 // ==========================================================
 
 function getCatalogKeyboard(): string {
@@ -57,7 +57,8 @@ function getCatalogKeyboard(): string {
             ['label' => '✍️ Описать свой заказ', 'payload' => ['act' => 'custom_order'], 'color' => 'positive'],
         ],
         [
-            ['label' => '🎬 Сотрудничество / Медиа', 'payload' => ['act' => 'service', 'key' => 'media'], 'color' => 'secondary'],
+            ['label' => '⭐ Отзывы клиентов', 'payload' => ['act' => 'reviews_view'], 'color' => 'secondary'],
+            ['label' => '🎬 Сотрудничество', 'payload' => ['act' => 'service', 'key' => 'media'], 'color' => 'secondary'],
         ],
     ]);
 }
@@ -103,6 +104,230 @@ function getReferralKeyboard(string $serviceKey): string {
             ['label' => '⬅️ Отмена', 'payload' => ['act' => 'catalog'], 'color' => 'negative'],
         ],
     ]);
+}
+
+function buildOrderRatingKeyboard(int $orderId, bool $offerSupportSub = true): string {
+    $rows = [
+        [
+            ['label' => '⭐ 5 — Супер!', 'payload' => ['act' => 'rev_rate', 'id' => $orderId, 'stars' => 5], 'color' => 'positive'],
+            ['label' => '⭐ 4 — Хорошо', 'payload' => ['act' => 'rev_rate', 'id' => $orderId, 'stars' => 4], 'color' => 'primary'],
+        ],
+        [
+            ['label' => '⭐ 3', 'payload' => ['act' => 'rev_rate', 'id' => $orderId, 'stars' => 3], 'color' => 'secondary'],
+            ['label' => '⭐ 2', 'payload' => ['act' => 'rev_rate', 'id' => $orderId, 'stars' => 2], 'color' => 'secondary'],
+            ['label' => '⭐ 1', 'payload' => ['act' => 'rev_rate', 'id' => $orderId, 'stars' => 1], 'color' => 'negative'],
+        ],
+    ];
+    if ($offerSupportSub) {
+        $rows[] = [
+            ['label' => '🛡 Подключить поддержку 24/7 (290₽/мес)', 'payload' => ['act' => 'service', 'key' => 'support_sub'], 'color' => 'positive'],
+        ];
+    }
+    $rows[] = [
+        ['label' => '🛒 Вернуться в магазин', 'payload' => ['act' => 'catalog'], 'color' => 'secondary'],
+    ];
+    return makeInlineKeyboard($rows);
+}
+
+function buildReviewTagsKeyboard(int $orderId, int $stars): string {
+    $rows = [];
+    foreach (REVIEW_QUICK_TAGS as $tKey => $tLabel) {
+        $rows[] = [
+            ['label' => $tLabel, 'payload' => ['act' => 'rev_tag', 'id' => $orderId, 'stars' => $stars, 'tag' => $tKey], 'color' => 'primary'],
+        ];
+    }
+    $rows[] = [
+        ['label' => '⬅️ Изменить оценку', 'payload' => ['act' => 'rev_back', 'id' => $orderId], 'color' => 'secondary'],
+    ];
+    return makeInlineKeyboard($rows);
+}
+
+function buildStaffReviewText(array $rev): string {
+    $st = (string)($rev['status'] ?? 'pending');
+    $stMap = [
+        'pending'              => '⏳ На модерации',
+        'approved'             => '✅ Опубликован',
+        'rejected'             => '❌ Скрыт',
+        'negative_intercepted' => '🚨 Перехвачен (низкая оценка)',
+    ];
+    $stLabel = $stMap[$st] ?? $st;
+    $starsStr = formatStarsVisual((int)($rev['stars'] ?? 5));
+
+    $lines = [
+        "✦ ── ОТЗЫВ #R{$rev['id']} • {$stLabel} ── ✦",
+        "",
+        "📦 Заказ: #{$rev['order_id']} ({$rev['service_emoji']} {$rev['service_title']})",
+        "👤 Клиент: [id{$rev['user_id']}|{$rev['user_name']}]",
+        "🌟 Оценка: {$starsStr}",
+        "💬 Текст отзыва:\n«{$rev['text']}»",
+        "🕒 Оставлен: " . date('d.m.Y H:i', (int)$rev['created_at']),
+    ];
+
+    if (!empty($rev['pub_note'])) {
+        $lines[] = "📢 Публикация: {$rev['pub_note']}";
+    }
+    if (!empty($rev['bonus_code'])) {
+        $lines[] = "🎁 Выдан бонус клиенту: {$rev['bonus_code']} (-{$rev['bonus_percent']}%)";
+    }
+
+    return implode("\n", $lines);
+}
+
+function buildStaffReviewKeyboard(array $rev): string {
+    $rid = (int)$rev['id'];
+    $uid = (int)$rev['user_id'];
+    $st  = (string)($rev['status'] ?? 'pending');
+
+    $rows = [
+        [
+            ['type' => 'open_link', 'link' => "https://vk.com/id{$uid}", 'label' => '💬 Связаться с клиентом'],
+        ],
+    ];
+
+    if ($st === 'pending') {
+        $rows[] = [
+            ['label' => '✅ Опубликовать', 'payload' => ['act' => 'rev_approve', 'id' => $rid], 'color' => 'positive'],
+            ['label' => '❌ Скрыть', 'payload' => ['act' => 'rev_reject', 'id' => $rid], 'color' => 'negative'],
+        ];
+    }
+
+    return makeInlineKeyboard($rows);
+}
+
+function showReviewsShowcase(int $peerId, ?int $cmid = null): void {
+    $db = loadDb();
+    $summary = getReviewsSummary($db);
+    $count = (int)$summary['count'];
+    $avg   = number_format((float)$summary['avg'], 2, '.', '');
+    $bonusPct = (int)($db['review_bonus_percent'] ?? DEFAULT_REVIEW_BONUS_PERCENT);
+
+    $lines = [
+        "✦ ── ОТЗЫВЫ КЛИЕНТОВ LUMINA ── ✦",
+        "",
+    ];
+
+    if ($count === 0) {
+        $lines[] = "⭐ Подтверждённых отзывов в боте пока нет — станьте первым и получите скидку {$bonusPct}% на следующий заказ!";
+        $lines[] = "💬 Все отзывы также доступны в обсуждении нашего сообщества ВКонтакте 👇";
+    } else {
+        $lines[] = "🌟 Общий рейтинг: {$avg} / 5.0 (подтверждённых заказов: {$count})";
+        $lines[] = "🎁 За отзыв после заказа дарим скидку {$bonusPct}% на следующую покупку!";
+        $lines[] = "━━━━━━━━━━━━━━━━━━";
+
+        foreach ($summary['latest'] as $r) {
+            $dt = date('d.m.Y', (int)($r['created_at'] ?? time()));
+            $st = (int)($r['stars'] ?? 5);
+            $lines[] = "⭐ {$st}/5 • {$r['service_emoji']} {$r['service_title']} (Заказ #{$r['order_id']}, {$dt})";
+            $lines[] = "«{$r['text']}» — {$r['user_name']}";
+            $lines[] = "";
+        }
+    }
+
+    $kb = makeInlineKeyboard([
+        [
+            ['type' => 'open_link', 'link' => REVIEWS_URL, 'label' => '💬 Все отзывы ВКонтакте'],
+        ],
+        [
+            ['label' => '🛒 Перейти к услугам', 'payload' => ['act' => 'catalog'], 'color' => 'positive'],
+        ],
+    ]);
+
+    $text = trim(implode("\n", $lines));
+    if ($cmid !== null && $cmid > 0 && editMessage($peerId, $cmid, $text, $kb)) {
+        return;
+    }
+    sendNewMessage($peerId, $text, $kb);
+}
+
+function submitCustomerReview(int $userId, int $orderId, int $stars, string $reviewText, ?int $userCmid = null): void {
+    $db = loadDb();
+    $order = $db['orders'][(string)$orderId] ?? null;
+    if (!is_array($order) || (int)($order['user_id'] ?? 0) !== $userId) {
+        clearUserSession($userId);
+        showCatalogUi($userId, $userCmid);
+        return;
+    }
+
+    if (!empty($order['review_submitted'])) {
+        clearUserSession($userId);
+        $alreadyText = "✅ Вы уже оставили отзыв по заказу #{$orderId}. Спасибо за обратную связь!";
+        $kb = makeInlineKeyboard([
+            [['label' => '⭐ Смотреть отзывы', 'payload' => ['act' => 'reviews_view'], 'color' => 'primary']],
+            [['label' => '🛒 Вернуться в магазин', 'payload' => ['act' => 'catalog'], 'color' => 'secondary']],
+        ]);
+        if ($userCmid !== null && $userCmid > 0 && editMessage($userId, $userCmid, $alreadyText, $kb)) {
+            return;
+        }
+        sendNewMessage($userId, $alreadyText, $kb);
+        return;
+    }
+
+    $starsClean = max(1, min(5, $stars));
+    $textClean  = trim($reviewText) !== '' ? trim($reviewText) : 'Отличная работа!';
+    $isNegative = ($starsClean <= 3);
+    $revStatus  = $isNegative ? 'negative_intercepted' : 'pending';
+
+    $rev = null;
+    updateDb(function (array &$st) use ($order, $orderId, $userId, $starsClean, $textClean, $revStatus, &$rev): void {
+        $rid = (int)($st['next_review_id'] ?? 1);
+        $st['next_review_id'] = $rid + 1;
+        $rev = [
+            'id'            => $rid,
+            'order_id'      => $orderId,
+            'user_id'       => $userId,
+            'user_name'     => (string)($order['user_name'] ?? getVkUserName($userId)),
+            'service_key'   => (string)($order['service_key'] ?? ''),
+            'service_title' => (string)($order['service_title'] ?? 'Услуга'),
+            'service_emoji' => (string)($order['service_emoji'] ?? '📦'),
+            'stars'         => $starsClean,
+            'text'          => $textClean,
+            'status'        => $revStatus,
+            'created_at'    => time(),
+            'published_at'  => 0,
+            'pub_note'      => '',
+            'bonus_code'    => '',
+            'bonus_percent' => 0,
+        ];
+        $st['reviews'][(string)$rid] = $rev;
+        if (isset($st['orders'][(string)$orderId])) {
+            $st['orders'][(string)$orderId]['review_submitted'] = true;
+            $st['orders'][(string)$orderId]['review_id'] = $rid;
+        }
+        unset($st['sessions'][(string)$userId]);
+    });
+
+    $staffPeerId = getTargetOrderChatPeerId($db);
+    $staffText   = buildStaffReviewText($rev);
+    $staffKb     = buildStaffReviewKeyboard($rev);
+
+    if ($staffPeerId > 0) {
+        sendNewMessage($staffPeerId, $staffText, $staffKb);
+    } else {
+        foreach (BOT_OWNER_IDS as $ownId) {
+            sendNewMessage($ownId, $staffText, $staffKb);
+        }
+    }
+
+    if ($isNegative) {
+        $clientReply = "🙏 Спасибо за честную обратную связь по заказу #{$orderId}!\n\n"
+                     . "Нам очень важно, чтобы всё работало идеально. Мы уже передали ваше обращение старшему администратору — скоро свяжемся с вами в этом диалоге, чтобы разобраться и всё исправить.";
+        $clientKb = makeInlineKeyboard([
+            [['label' => '🛒 Вернуться в магазин', 'payload' => ['act' => 'catalog'], 'color' => 'primary']],
+        ]);
+    } else {
+        $bonusPct = (int)($db['review_bonus_percent'] ?? DEFAULT_REVIEW_BONUS_PERCENT);
+        $clientReply = "🎉 Спасибо за вашу оценку " . formatStarsVisual($starsClean) . " по заказу #{$orderId}!\n\n"
+                     . "Ваш отзыв отправлен на проверку — сразу после публикации я пришлю вам персональный промокод на скидку {$bonusPct}% на следующий заказ 🎁";
+        $clientKb = makeInlineKeyboard([
+            [['label' => '⭐ Посмотреть отзывы', 'payload' => ['act' => 'reviews_view'], 'color' => 'primary']],
+            [['label' => '🛒 Вернуться в магазин', 'payload' => ['act' => 'catalog'], 'color' => 'secondary']],
+        ]);
+    }
+
+    if ($userCmid !== null && $userCmid > 0 && editMessage($userId, $userCmid, $clientReply, $clientKb)) {
+        return;
+    }
+    sendNewMessage($userId, $clientReply, $clientKb);
 }
 
 function showPartnerCabinet(int $userId, ?int $cmid = null): void {
@@ -188,6 +413,10 @@ function buildStaffOrderText(array $order): string {
         $lines[] = "📝 Описание заказа:\n{$order['custom_description']}";
     }
 
+    if (!empty($order['applied_bonus_note'])) {
+        $lines[] = "🎁 Бонус клиента: {$order['applied_bonus_note']}";
+    }
+
     $lines[] = "📢 Источник / реферал: {$order['referral']}";
     if (!empty($order['ref_partner_code'])) {
         $lines[] = "🔗 Закреплённый медиа-партнёр: {$order['ref_partner_code']}";
@@ -222,7 +451,6 @@ function buildStaffOrderKeyboard(array $order): string {
         ],
     ];
 
-    // Кнопки быстрых шаблонов для активных заявок (new / in_progress)
     if (in_array($status, ['new', 'in_progress'], true)) {
         $rows[] = [
             ['label' => '🔑 Запросить FTP/БД', 'payload' => ['act' => 'tpl_ftp', 'id' => $oid], 'color' => 'primary'],
@@ -290,13 +518,24 @@ function getTemplateMessageForClient(string $tplAct, array $order, array $db): a
 }
 
 function showCatalogUi(int $peerId, ?int $cmid = null): void {
-    // При явном открытии витрины запускаем свежий цикл авто-дожима
     recordShopVisit($peerId, '', true);
 
-    $boundRef = getBoundUserRefCode($peerId);
-    $refBanner = ($boundRef !== '') ? "\n🔗 Вы перешли по приглашению партнёра: {$boundRef}\n" : "";
+    $db = loadDb();
+    $boundRef = getBoundUserRefCode($peerId, $db);
+    $activeBonus = getActiveUserBonus($peerId, $db);
 
-    $text = "✦ ── МАГАЗИН УСЛУГ LUMINA ── ✦{$refBanner}\n"
+    $banners = '';
+    if ($boundRef !== '') {
+        $banners .= "\n🔗 Вы перешли по приглашению партнёра: {$boundRef}";
+    }
+    if (is_array($activeBonus)) {
+        $banners .= "\n🎁 У вас активна скидка {$activeBonus['percent']}% за отзыв (промокод {$activeBonus['code']}) — применится автоматически!";
+    }
+    if ($banners !== '') {
+        $banners .= "\n";
+    }
+
+    $text = "✦ ── МАГАЗИН УСЛУГ LUMINA ── ✦{$banners}\n"
           . "Выберите нужную категорию кнопкой ниже или нажмите «✍️ Описать свой заказ», если у вас индивидуальная задача:";
 
     if ($cmid !== null && $cmid > 0 && editMessage($peerId, $cmid, $text, getCatalogKeyboard())) {
@@ -336,8 +575,16 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
         $refClean = trim($referral) !== '' ? trim($referral) : 'Не указано';
     }
 
+    $bonusNote = '';
+    if ($serviceKey !== 'media') {
+        $activeBonus = getActiveUserBonus($userId, $dbSnap);
+        if (is_array($activeBonus)) {
+            $bonusNote = "Скидка {$activeBonus['percent']}% (промокод {$activeBonus['code']})";
+        }
+    }
+
     $order = null;
-    updateDb(function (array &$db) use ($userId, $userName, $serviceKey, $srv, $refClean, $descClean, $partnerCode, &$order): void {
+    updateDb(function (array &$db) use ($userId, $userName, $serviceKey, $srv, $refClean, $descClean, $partnerCode, $bonusNote, &$order): void {
         $oid = (int)($db['next_order_id'] ?? 1);
         $db['next_order_id'] = $oid + 1;
         $order = [
@@ -348,10 +595,13 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
             'service_title'       => $srv['title'],
             'service_emoji'       => $srv['emoji'],
             'custom_description'  => $descClean,
+            'applied_bonus_note'  => $bonusNote,
             'referral'            => $refClean,
             'ref_partner_code'    => $partnerCode,
             'partner_reward_note' => '',
             'templates_sent'      => [],
+            'review_submitted'    => false,
+            'review_id'           => 0,
             'status'              => 'new',
             'created_at'          => time(),
             'worker_id'           => 0,
@@ -367,6 +617,10 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
             $db['partners'][$partnerCode]['orders_total'] = (int)($db['partners'][$partnerCode]['orders_total'] ?? 0) + 1;
         }
     });
+
+    if ($bonusNote !== '' && is_array($order)) {
+        consumeUserBonusForOrder($userId, (int)$order['id']);
+    }
 
     markShopOrdered($userId);
 
@@ -391,9 +645,10 @@ function finalizeAndSubmitOrder(int $userId, string $serviceKey, string $referra
         }
     }
 
-    $descLine = ($descClean !== '') ? "\n📝 Ваш заказ: {$descClean}" : "";
+    $descLine  = ($descClean !== '') ? "\n📝 Ваш заказ: {$descClean}" : "";
+    $bonusLine = ($bonusNote !== '') ? "\n🎁 Применён бонус: {$bonusNote}" : "";
     $clientText = "✅ Заявка #{$order['id']} успешно отправлена!\n\n"
-                . "📦 Услуга: {$srv['emoji']} {$srv['title']}{$descLine}\n"
+                . "📦 Услуга: {$srv['emoji']} {$srv['title']}{$descLine}{$bonusLine}\n"
                 . "📢 Источник: {$refClean}\n\n"
                 . "Мы уже передали вашу заявку команде LUMINA — скоро свяжемся с вами и уведомим здесь, как только возьмём её в работу!";
 
@@ -430,6 +685,12 @@ if ($data['type'] === 'message_event') {
         answerCallbackEvent($eventId, $userId, $peerId);
         clearUserSession($userId);
         showCatalogUi($peerId, $cmid);
+        exit('ok');
+    }
+
+    if ($act === 'reviews_view') {
+        answerCallbackEvent($eventId, $userId, $peerId);
+        showReviewsShowcase($peerId, $cmid);
         exit('ok');
     }
 
@@ -529,7 +790,6 @@ if ($data['type'] === 'message_event') {
         $srv = $services[$key];
         recordShopVisit($userId, (string)$srv['title']);
 
-        // Если клиент уже пришёл по ?ref= или подключает подписку 24/7 после сдачи форума — оформляем без лишнего шага!
         $boundCode = getBoundUserRefCode($userId);
         if (($boundCode !== '' || $key === 'support_sub') && $key !== 'media') {
             $refArg = ($boundCode !== '') ? $boundCode : 'Подписка 24/7 из меню / после сдачи форума';
@@ -569,6 +829,153 @@ if ($data['type'] === 'message_event') {
         $key = (string)($payload['key'] ?? ($sess['service_key'] ?? ''));
         $customDesc = (string)($sess['custom_desc'] ?? '');
         finalizeAndSubmitOrder($userId, $key, 'Не указано', $cmid, $customDesc);
+        exit('ok');
+    }
+
+    // --- Шаг 1 отзыва: клиент нажал кнопку оценки 1..5 звёзд ---
+    if ($act === 'rev_rate') {
+        $oid   = (int)($payload['id'] ?? 0);
+        $stars = max(1, min(5, (int)($payload['stars'] ?? 5)));
+        $db = loadDb();
+        $order = $db['orders'][(string)$oid] ?? null;
+
+        if (!is_array($order) || (int)($order['user_id'] ?? 0) !== $userId) {
+            answerCallbackEvent($eventId, $userId, $peerId, 'Заказ не найден');
+            exit('ok');
+        }
+        if (!empty($order['review_submitted'])) {
+            answerCallbackEvent($eventId, $userId, $peerId, 'Отзыв по этому заказу уже оставлен!');
+            exit('ok');
+        }
+
+        answerCallbackEvent($eventId, $userId, $peerId, "Оценка: {$stars}/5");
+        setUserSession($userId, [
+            'step'     => 'wait_review_text',
+            'order_id' => $oid,
+            'stars'    => $stars,
+            'ui_cmid'  => $cmid,
+        ]);
+
+        $promptLine = ($stars <= 3)
+            ? "Подскажите, пожалуйста, что пошло не так или чего не хватило? Мы сразу разберёмся и всё исправим:"
+            : "Напишите пару слов о работе ответным сообщением ИЛИ выберите готовый быстрый тег кнопкой ниже 👇";
+
+        $txt = "⭐ Оценка по заказу #{$oid}: " . formatStarsVisual($stars) . "\n\n" . $promptLine;
+        $kb  = buildReviewTagsKeyboard($oid, $stars);
+        if (!editMessage($peerId, $cmid, $txt, $kb)) {
+            $sent = sendNewMessage($peerId, $txt, $kb);
+            if (!empty($sent['cmid'])) {
+                setUserSession($userId, [
+                    'step'     => 'wait_review_text',
+                    'order_id' => $oid,
+                    'stars'    => $stars,
+                    'ui_cmid'  => (int)$sent['cmid'],
+                ]);
+            }
+        }
+        exit('ok');
+    }
+
+    if ($act === 'rev_back') {
+        answerCallbackEvent($eventId, $userId, $peerId);
+        $oid = (int)($payload['id'] ?? 0);
+        clearUserSession($userId);
+        $db = loadDb();
+        $order = $db['orders'][(string)$oid] ?? null;
+        if (is_array($order)) {
+            $bonusPct = (int)($db['review_bonus_percent'] ?? DEFAULT_REVIEW_BONUS_PERCENT);
+            $txt = "⭐ Оцените выполнение заказа #{$oid} ({$order['service_emoji']} {$order['service_title']}):\n\n"
+                 . "Выберите оценку кнопкой ниже — за отзыв дарим промокод на скидку {$bonusPct}% на следующий заказ 🎁";
+            $offerSub = ((string)($order['service_key'] ?? '') !== 'support_sub');
+            editMessage($peerId, $cmid, $txt, buildOrderRatingKeyboard($oid, $offerSub));
+        }
+        exit('ok');
+    }
+
+    if ($act === 'rev_tag') {
+        $oid    = (int)($payload['id'] ?? 0);
+        $stars  = max(1, min(5, (int)($payload['stars'] ?? 5)));
+        $tagKey = (string)($payload['tag'] ?? '');
+        $tags   = REVIEW_QUICK_TAGS;
+        $tagTxt = (string)($tags[$tagKey] ?? '⚡ Сделали быстро и чётко');
+
+        answerCallbackEvent($eventId, $userId, $peerId, 'Спасибо за отзыв!');
+        submitCustomerReview($userId, $oid, $stars, $tagTxt, $cmid);
+        exit('ok');
+    }
+
+    // --- Модерация отзывов в беседе персонала: Опубликовать / Скрыть ---
+    if (in_array($act, ['rev_approve', 'rev_reject'], true)) {
+        $rid = (int)($payload['id'] ?? 0);
+        $targetChat = getTargetOrderChatPeerId();
+
+        if (!isOwner($userId) && ($targetChat <= 0 || $peerId !== $targetChat)) {
+            answerCallbackEvent($eventId, $userId, $peerId, 'Недостаточно прав');
+            exit('ok');
+        }
+
+        $db = loadDb();
+        $rev = $db['reviews'][(string)$rid] ?? null;
+        if (!is_array($rev)) {
+            answerCallbackEvent($eventId, $userId, $peerId, 'Отзыв не найден');
+            exit('ok');
+        }
+
+        if ((string)($rev['status'] ?? '') !== 'pending') {
+            answerCallbackEvent($eventId, $userId, $peerId, 'Отзыв уже промодерирован');
+            exit('ok');
+        }
+
+        if ($act === 'rev_reject') {
+            $updatedRev = null;
+            updateDb(function (array &$st) use ($rid, &$updatedRev): void {
+                if (!isset($st['reviews'][(string)$rid])) return;
+                $st['reviews'][(string)$rid]['status'] = 'rejected';
+                $updatedRev = $st['reviews'][(string)$rid];
+            });
+            answerCallbackEvent($eventId, $userId, $peerId, "Отзыв #R{$rid} скрыт");
+            if (is_array($updatedRev)) {
+                editMessage($peerId, $cmid, buildStaffReviewText($updatedRev), buildStaffReviewKeyboard($updatedRev));
+            }
+            exit('ok');
+        }
+
+        $pub = publishReviewExternally($rev, $db);
+        $clientVkId = (int)($rev['user_id'] ?? 0);
+        $bonus = grantReviewBonusToUser($clientVkId, $rid);
+
+        $updatedRev = null;
+        updateDb(function (array &$st) use ($rid, $pub, $bonus, &$updatedRev): void {
+            $k = (string)$rid;
+            if (!isset($st['reviews'][$k])) return;
+            $st['reviews'][$k]['status']        = 'approved';
+            $st['reviews'][$k]['published_at']  = time();
+            $st['reviews'][$k]['vk_comment_id'] = (int)($pub['comment_id'] ?? 0);
+            $st['reviews'][$k]['pub_note']      = (string)($pub['note'] ?? '');
+            $st['reviews'][$k]['bonus_code']    = (string)($bonus['code'] ?? '');
+            $st['reviews'][$k]['bonus_percent'] = (int)($bonus['percent'] ?? DEFAULT_REVIEW_BONUS_PERCENT);
+            $updatedRev = $st['reviews'][$k];
+        });
+
+        answerCallbackEvent($eventId, $userId, $peerId, "Отзыв #R{$rid} опубликован, бонус выдан!");
+        if (is_array($updatedRev)) {
+            editMessage($peerId, $cmid, buildStaffReviewText($updatedRev), buildStaffReviewKeyboard($updatedRev));
+        }
+
+        if ($clientVkId > 0) {
+            $bonusKb = makeInlineKeyboard([
+                [['label' => '🛒 Использовать скидку ' . $bonus['percent'] . '%', 'payload' => ['act' => 'catalog'], 'color' => 'positive']],
+                [['label' => '⭐ Посмотреть отзывы', 'payload' => ['act' => 'reviews_view'], 'color' => 'secondary']],
+            ]);
+            sendNewMessage(
+                $clientVkId,
+                "🎁 Спасибо за ваш отзыв о LUMINA! Он опубликован в нашей витрине.\n\n"
+                . "Ваш персональный бонус активирован:\n"
+                . "🎟 Промокод: {$bonus['code']} — скидка {$bonus['percent']}% на следующий заказ (стиль, плагин, настройка или подписка 24/7).\n\n"
+                . "Скидка применится автоматически при оформлении следующей заявки 👇",
+                $bonusKb
+            );
+        }
         exit('ok');
     }
 
@@ -683,7 +1090,6 @@ if ($data['type'] === 'message_event') {
             answerCallbackEvent($eventId, $userId, $peerId, "Заказ #{$oid} завершён!");
 
             if (is_array($updated)) {
-                // 1. Автоматически начисляем бонус медиа-партнёру
                 $pCode = (string)($updated['ref_partner_code'] ?? '');
                 if ($pCode !== '') {
                     $rw = rewardPartnerForCompletedOrder($pCode, $updated);
@@ -698,7 +1104,8 @@ if ($data['type'] === 'message_event') {
                     }
                 }
 
-                // 2. Если это была подписка «Тех. поддержка 24/7» — активируем её на 30 дней!
+                $bonusPct = (int)($db['review_bonus_percent'] ?? DEFAULT_REVIEW_BONUS_PERCENT);
+
                 $srvKey = (string)($updated['service_key'] ?? '');
                 if ($srvKey === 'support_sub') {
                     $subInfo = activateSupportSubscription((int)$updated['user_id'], (string)$updated['user_name'], 30, 290);
@@ -708,35 +1115,21 @@ if ($data['type'] === 'message_event') {
                     sendNewMessage(
                         (int)$updated['user_id'],
                         "🛡 Подписка «Тех. поддержка форума 24/7» активирована до {$expDate}!\n\n"
-                        . "Теперь по любым вопросам (бэкапы, установка плагинов, правка багов, обновление ролей под ивенты) просто пишите прямо в этот диалог — мы на связи 24/7!",
-                        makeInlineKeyboard([
-                            [['type' => 'open_link', 'link' => REVIEWS_URL, 'label' => '⭐ Оставить отзыв']],
-                            [['label' => '🛒 Вернуться в магазин', 'payload' => ['act' => 'catalog'], 'color' => 'primary']],
-                        ])
+                        . "Теперь по любым вопросам (бэкапы, установка плагинов, правка багов, обновление ролей под ивенты) просто пишите прямо в этот диалог — мы на связи 24/7!\n\n"
+                        . "⭐ Оцените оформление в 1 нажатие ниже — за отзыв дарим скидку {$bonusPct}% на следующую покупку 🎁",
+                        buildOrderRatingKeyboard($oid, false)
                     );
                     exit('ok');
                 }
 
                 editMessage($peerId, $cmid, buildStaffOrderText($updated), buildStaffOrderKeyboard($updated));
 
-                // 3. Сообщение о готовности + отзыв
-                $reviewKb = makeInlineKeyboard([
-                    [
-                        ['type' => 'open_link', 'link' => REVIEWS_URL, 'label' => '⭐ Оставить отзыв'],
-                    ],
-                    [
-                        ['label' => '🛡 Подключить поддержку 24/7 (290₽/мес)', 'payload' => ['act' => 'service', 'key' => 'support_sub'], 'color' => 'positive'],
-                    ],
-                    [
-                        ['label' => '🛒 Сделать новый заказ', 'payload' => ['act' => 'catalog'], 'color' => 'primary'],
-                    ],
-                ]);
                 sendNewMessage(
                     (int)$updated['user_id'],
                     "🎉 Ваш заказ #{$oid} ({$updated['service_emoji']} {$updated['service_title']}) полностью готов!\n\n"
-                    . "Спасибо, что выбрали LUMINA! Будем очень благодарны, если вы оставите короткий отзыв о нашей работе 👇\n\n"
-                    . "💡 Хотите, чтобы мы следили за форумом за вас? Подключите ежемесячную подписку «🛡 Тех. поддержка форума 24/7» (290 руб./мес): регулярные бэкапы, установка плагинов, правка багов и обновление ролей под сезонные ивенты.",
-                    $reviewKb
+                    . "Спасибо, что выбрали LUMINA! Оцените нашу работу в 1 клик ниже — за отзыв подарим промокод на скидку {$bonusPct}% на следующий заказ 🎁\n\n"
+                    . "💡 Также вы можете подключить ежемесячную подписку «🛡 Тех. поддержка форума 24/7» (290 руб./мес): регулярные бэкапы, установка плагинов, правка багов и обновление ролей под сезонные ивенты.",
+                    buildOrderRatingKeyboard($oid, true)
                 );
             }
             exit('ok');
@@ -819,7 +1212,6 @@ if ($fromId <= 0) {
     exit('ok');
 }
 
-// 4.1.5. Автоматическое считывание реф-параметра (?ref=...) при переходе в ЛС
 $incomingRef = trim((string)($msg['ref'] ?? ''));
 $incomingRefSource = trim((string)($msg['ref_source'] ?? ''));
 $justBoundRef = null;
@@ -855,7 +1247,7 @@ if (preg_match('/^[!\/\.]id$/iu', $cleanText)) {
 }
 
 // 4.3. Команды управления (для владельцев бота)
-if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|статус|status|рассылка|broadcast|интервал|interval|чат|chat|чаты|chats|триггеры|triggers|триггер|trigger|кд|cd|текст|text|превью|preview|тихийчас|quiet|антиспам|antispam|заказы|orders|рефералы|refs|дожим|nudge|партнеры|partners|партнер|partner|реквизиты|pay|подписки|subs|помощь|help)(?:\s+(.*))?$/isu', $cleanText, $m)) {
+if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|статус|status|рассылка|broadcast|интервал|interval|чат|chat|чаты|chats|триггеры|triggers|триггер|trigger|кд|cd|текст|text|превью|preview|тихийчас|quiet|антиспам|antispam|заказы|orders|рефералы|refs|дожим|nudge|партнеры|partners|партнер|partner|реквизиты|pay|подписки|subs|отзывы|reviews|помощь|help)(?:\s+(.*))?$/isu', $cleanText, $m)) {
     $cmd  = mb_strtolower($m[1]);
     $args = trim((string)($m[2] ?? ''));
 
@@ -871,7 +1263,7 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
                     ];
                 }
             });
-            sendNewMessage($peerId, "✅ Готово! Этот чат (peer_id: {$peerId}) установлен для приёма заявок из магазина.\n(Рекламная рассылка в этой рабочей беседе автоматически выключена).");
+            sendNewMessage($peerId, "✅ Готово! Этот чат (peer_id: {$peerId}) установлен для приёма заявок и модерации отзывов.\n(Рекламная рассылка в этой рабочей беседе автоматически выключена).");
             exit('ok');
 
         case 'помощь':
@@ -886,14 +1278,54 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
                 . "• !текст [текст / сброс] | !текст медиа [текст / сброс] | !превью [медиа]\n"
                 . "• !тихийчас 23-08 (или выкл) | !антиспам вкл/выкл | !чат вкл/выкл | !чаты\n"
                 . "• !триггеры | !триггер +фраза / -фраза | !кд [сек]\n\n"
-                . "🎯 Авто-дожим, подписки 24/7 и медиа (?ref=):\n"
+                . "⭐ Отзывы, дожим, подписки 24/7 и медиа (?ref=):\n"
+                . "• !отзывы — витрина отзывов | !отзывы тема <id или URL> | !отзывы бонус <процент>\n"
                 . "• !дожим вкл / выкл / время [мин] / список / тест\n"
-                . "• !реквизиты [текст / сброс] — текст для кнопки «💳 Отправить реквизиты»\n"
+                . "• !реквизиты [текст / сброс] — реквизиты для кнопки оплаты\n"
                 . "• !подписки — активные подписки «Тех. поддержка 24/7»\n"
                 . "• !партнеры | !партнер создать <код> <vk_id> [руб] | ставка | выплата\n\n"
                 . "🛒 Заявки:\n"
                 . "• /id | /setchat | !заказы | !рефералы | !статус"
             );
+            exit('ok');
+
+        case 'отзывы':
+        case 'reviews':
+            if ($args === '') {
+                showReviewsShowcase($peerId);
+                exit('ok');
+            }
+            if (preg_match('/^(?:тема|topic)\s+(.+)$/iu', $args, $tm)) {
+                $rawTopic = trim($tm[1]);
+                $topicNum = 0;
+                if (preg_match('/topic-\d+_(\d+)/i', $rawTopic, $um)) {
+                    $topicNum = (int)$um[1];
+                } elseif (ctype_digit($rawTopic)) {
+                    $topicNum = (int)$rawTopic;
+                }
+                if ($topicNum <= 0) {
+                    sendNewMessage($peerId, "⚠️ Укажите ID темы обсуждения ВК или ссылку на неё.\nПример: !отзывы тема https://vk.com/topic-243796188_52345678");
+                    exit('ok');
+                }
+                updateDb(function (array &$s) use ($topicNum): void {
+                    $s['reviews_topic_id'] = $topicNum;
+                });
+                sendNewMessage($peerId, "✅ Тема обсуждений ВК (#{$topicNum}) привязана! Теперь при нажатии «✅ Опубликовать» отзыв будет автоматически отправляться в это обсуждение.");
+                exit('ok');
+            }
+            if (preg_match('/^(?:бонус|bonus|скидка)\s+(\d+)$/iu', $args, $bm)) {
+                $pct = (int)$bm[1];
+                if ($pct < 5 || $pct > 90) {
+                    sendNewMessage($peerId, "⚠️ Укажите процент скидки за отзыв от 5 до 90 (например: !отзывы бонус 15).");
+                    exit('ok');
+                }
+                updateDb(function (array &$s) use ($pct): void {
+                    $s['review_bonus_percent'] = $pct;
+                });
+                sendNewMessage($peerId, "🎁 Бонус за оставленный отзыв установлен: промокод на скидку {$pct}%.");
+                exit('ok');
+            }
+            sendNewMessage($peerId, "⚠️ Использование:\n• !отзывы — открыть витрину отзывов\n• !отзывы тема <ссылка или ID темы ВК>\n• !отзывы бонус <процент>");
             exit('ok');
 
         case 'реквизиты':
@@ -907,7 +1339,7 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
             updateDb(function (array &$s) use ($newPay): void {
                 $s['payment_details'] = $newPay;
             });
-            sendNewMessage($peerId, "✅ Реквизиты обновлены! Теперь кнопка «💳 Отправить реквизиты» будет отправлять этот текст.");
+            sendNewMessage($peerId, "✅ Реквизиты обновлены!");
             exit('ok');
 
         case 'подписки':
@@ -954,6 +1386,12 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
             $donCnt = count(array_filter($orders, fn($o) => ($o['status'] ?? '') === 'done'));
             $subsCnt = count(array_filter($s['subscriptions'] ?? [], fn($sb) => is_array($sb) && (int)($sb['expires_at'] ?? 0) > time()));
             $partnersCnt = count($s['partners'] ?? []);
+
+            $revSum = getReviewsSummary($s);
+            $pendingRevs = count(array_filter($s['reviews'] ?? [], fn($r) => is_array($r) && ($r['status'] ?? '') === 'pending'));
+            $topicId = (int)($s['reviews_topic_id'] ?? REVIEWS_TOPIC_ID);
+            $topicStr = $topicId > 0 ? "#{$topicId}" : 'не задана';
+
             $staffChat = getTargetOrderChatPeerId($s);
             $staffStr = $staffChat > 0 ? (string)$staffChat : 'не задан (/setchat)';
 
@@ -967,6 +1405,7 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
                 . "💬 Активных бесед: {$activeChats} из {$totalChats} | ⚡ Триггеров: " . count($s['triggers']) . "\n"
                 . "📈 Рассылок: " . (int)($s['stats']['broadcasts_sent'] ?? 0) . " | Триггеров: " . (int)($s['stats']['triggers_fired'] ?? 0) . "\n"
                 . "━━━━━━━━━━━━━━━━━━\n"
+                . "⭐ Отзывы: {$revSum['count']} опубл. (ср. {$revSum['avg']}/5), на модерации: {$pendingRevs}, тема ВК: {$topicStr}\n"
                 . "🎯 Авто-дожим: {$nudgeOn} (через {$nudgeMin} мин., в ожидании: {$pendingNudges}, отправлено: " . (int)($s['stats']['nudges_sent'] ?? 0) . ")\n"
                 . "🛡 Подписок 24/7: {$subsCnt} | 🎬 Медиа: {$partnersCnt} (рефералов: " . count($s['user_refs'] ?? []) . ")\n"
                 . "🛒 Заявки: 🆕 {$newCnt} | 🛠 {$wrkCnt} | ✅ {$donCnt}\n"
@@ -1013,7 +1452,7 @@ if (isOwner($fromId) && $cleanText !== '' && preg_match('/^[!\/\.](setchat|ст�
             if (preg_match('/^(?:время|time|мин)\s+(\d+)$/iu', $args, $nm)) {
                 $mins = (int)$nm[1];
                 if ($mins < 1 || $mins > 1440) {
-                    sendNewMessage($peerId, "⚠️ Укажите задержку в минутах от 1 до 1440 (например: !дожим время 150 или !дожим время 1 для теста).");
+                    sendNewMessage($peerId, "⚠️ Укажите задержку в минутах от 1 до 1440 (например: !дожим время 150).");
                     exit('ok');
                 }
                 updateDb(function (array &$s) use ($mins): void { $s['nudge_delay_sec'] = $mins * 60; });
@@ -1402,7 +1841,7 @@ if ($peerId > 2000000000) {
     exit('ok');
 }
 
-// 4.5. ЛС СООБЩЕСТВА: Магазин, Кабинет медиа, Описать свой заказ и Авто-реф
+// 4.5. ЛС СООБЩЕСТВА: Магазин, Отзывы, Кабинет медиа, Описать свой заказ и Авто-реф
 $payloadCmd = '';
 if (!empty($msg['payload'])) {
     $pl = json_decode((string)$msg['payload'], true);
@@ -1411,10 +1850,20 @@ if (!empty($msg['payload'])) {
     }
 }
 
+// Витрина отзывов (доступна любому клиенту по кнопке или слову «Отзывы»)
+if (
+    $payloadCmd === 'reviews'
+    || preg_match('/^(?:⭐\s*)?(отзывы|reviews|!отзывы)$/iu', $cleanText)
+) {
+    clearUserSession($fromId);
+    showReviewsShowcase($fromId);
+    exit('ok');
+}
+
 // Кабинет медиа-партнёра
 if (
     $payloadCmd === 'partner_cabinet'
-    || preg_match('/^(?:🎬\s*)?(кабинет\s+медиа|партнерка|партнёрка|рефка|моя\s+ссылка|!реф)$/iu', $cleanText)
+    || preg_match('/^(?:🎬\s*)?(медиа|кабинет\s+медиа|партнерка|партнёрка|рефка|моя\s+ссылка|!реф)$/iu', $cleanText)
 ) {
     clearUserSession($fromId);
     showPartnerCabinet($fromId);
@@ -1445,6 +1894,13 @@ $sess = getUserSession($fromId);
 if (is_array($sess) && $cleanText !== '') {
     $step = (string)($sess['step'] ?? '');
     $uiCmid = (int)($sess['ui_cmid'] ?? 0);
+
+    if ($step === 'wait_review_text') {
+        $oid   = (int)($sess['order_id'] ?? 0);
+        $stars = max(1, min(5, (int)($sess['stars'] ?? 5)));
+        submitCustomerReview($fromId, $oid, $stars, $cleanText, $uiCmid > 0 ? $uiCmid : null);
+        exit('ok');
+    }
 
     if ($step === 'wait_partner_code') {
         $desiredCode = sanitizeRefCode($cleanText);
@@ -1556,7 +2012,7 @@ if (is_array($activeOrder) && $cleanText !== '') {
 recordShopVisit($fromId, '', false);
 sendNewMessage(
     $peerId,
-    "Чтобы выбрать услугу, описать свой заказ или открыть кабинет медиа-партнёра, воспользуйтесь кнопками ниже 👇",
+    "Чтобы выбрать услугу, посмотреть отзывы или открыть кабинет медиа-партнёра, воспользуйтесь кнопками ниже 👇",
     getBottomMenuKeyboard()
 );
 

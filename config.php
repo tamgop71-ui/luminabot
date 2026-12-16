@@ -5,6 +5,8 @@ date_default_timezone_set('Europe/Moscow');
 
 define('VK_API_VERSION', '5.199');
 define('VK_GROUP_TOKEN', trim((string)(getenv('VK_GROUP_TOKEN') ?: '')));
+// Опциональный пользовательский токен для публикации отзывов в обсуждения ВК от имени администратора (если групповой токен ограничен)
+define('VK_REVIEWS_USER_TOKEN', trim((string)(getenv('VK_REVIEWS_USER_TOKEN') ?: '')));
 define('VK_CONFIRMATION_TOKEN', trim((string)(getenv('VK_CONFIRMATION_TOKEN') ?: '')));
 define('VK_SECRET_KEY', trim((string)(getenv('VK_SECRET_KEY') ?: '')));
 
@@ -14,8 +16,16 @@ define('VK_GROUP_ID', max(1, (int)(getenv('VK_GROUP_ID') ?: 243796188)));
 // ID беседы для заявок (узнаётся командой /id в нужной беседе, например 2000000001)
 define('ORDER_CHAT_PEER_ID', (int)(getenv('ORDER_CHAT_PEER_ID') ?: 0));
 
-// Ссылка на тему/раздел отзывов
+// Ссылка на тему/раздел отзывов и ID темы обсуждения ВК для авто-публикации (board.createComment)
 define('REVIEWS_URL', trim((string)(getenv('REVIEWS_URL') ?: 'https://m.vk.ru/club243796188')));
+define('REVIEWS_TOPIC_ID', max(0, (int)(getenv('REVIEWS_TOPIC_ID') ?: 0)));
+
+// Опциональное дублирование опубликованных отзывов в Telegram-канал/чат
+define('TG_BOT_TOKEN', trim((string)(getenv('TG_BOT_TOKEN') ?: '')));
+define('TG_CHAT_ID', trim((string)(getenv('TG_CHAT_ID') ?: '')));
+
+// Бонус за оставленный отзыв (скидка % на следующий заказ)
+define('DEFAULT_REVIEW_BONUS_PERCENT', max(5, min(90, (int)(getenv('REVIEW_BONUS_PERCENT') ?: 15))));
 
 // Владельцы бота
 $envOwners = trim((string)(getenv('OWNER_VK_ID') ?: '831772755,749573883'));
@@ -39,7 +49,7 @@ define('DEFAULT_NUDGE_DELAY_SEC', max(60, (int)(getenv('NUDGE_DELAY_SEC') ?: 900
 // Награда медиа-партнёру по умолчанию за каждый выполненный заказ
 define('DEFAULT_PARTNER_REWARD_RUB', max(0, (int)(getenv('PARTNER_REWARD_RUB') ?: 30)));
 
-// Реквизиты по умолчанию (можно изменить командой !реквизиты или переменной PAYMENT_DETAILS)
+// Реквизиты по умолчанию
 define('DEFAULT_PAYMENT_DETAILS', trim((string)(getenv('PAYMENT_DETAILS') ?: <<<'TXT'
 💳 Реквизиты для оплаты заказа LUMINA:
 
@@ -48,12 +58,20 @@ define('DEFAULT_PAYMENT_DETAILS', trim((string)(getenv('PAYMENT_DETAILS') ?: <<<
 TXT
 )));
 
+// Быстрые теги для отзыва в 1 нажатие
+define('REVIEW_QUICK_TAGS', [
+    'fast'    => '⚡ Сделали быстро и чётко',
+    'design'  => '🎨 Крутой дизайн и роли',
+    'setup'   => '⚙️ Помогли с настройкой с нуля',
+    'support' => '🛡 Отличная поддержка 24/7',
+]);
+
 define('DATA_DIR', '/app/data');
 if (!is_dir(DATA_DIR)) {
     @mkdir(DATA_DIR, 0777, true);
 }
 
-// Пост №1 в очереди рассылки (каждые 30 мин по очереди с постом №2)
+// Пост №1 в очереди рассылки
 define('DEFAULT_PROMO_TEXT', <<<'TXT'
 Запусти современный форум уже сегодня вместе с LUMINA 🚀
 
@@ -208,6 +226,11 @@ function sanitizeRefCode(string $raw): string {
     return $s;
 }
 
+function formatStarsVisual(int $stars): string {
+    $s = max(1, min(5, $stars));
+    return str_repeat('⭐', $s) . " ({$s}/5)";
+}
+
 function makeInlineKeyboard(array $rows): string {
     $vkRows = [];
     foreach ($rows as $row) {
@@ -290,7 +313,15 @@ function getBottomMenuKeyboard(): string {
                 [
                     'action' => [
                         'type'    => 'text',
-                        'label'   => '🎬 Кабинет медиа',
+                        'label'   => '⭐ Отзывы',
+                        'payload' => json_encode(['cmd' => 'reviews'], JSON_UNESCAPED_UNICODE),
+                    ],
+                    'color' => 'secondary',
+                ],
+                [
+                    'action' => [
+                        'type'    => 'text',
+                        'label'   => '🎬 Медиа',
                         'payload' => json_encode(['cmd' => 'partner_cabinet'], JSON_UNESCAPED_UNICODE),
                     ],
                     'color' => 'primary',
@@ -300,11 +331,11 @@ function getBottomMenuKeyboard(): string {
     ], JSON_UNESCAPED_UNICODE);
 }
 
-function vkApi(string $method, array $params = []): array {
+function vkApi(string $method, array $params = [], ?string $overrideToken = null): array {
     static $ch = null;
     static $lastUsed = 0;
 
-    $params['access_token'] = VK_GROUP_TOKEN;
+    $params['access_token'] = ($overrideToken !== null && $overrideToken !== '') ? $overrideToken : VK_GROUP_TOKEN;
     $params['v'] = VK_API_VERSION;
     $url = 'https://api.vk.com/method/' . $method;
 
