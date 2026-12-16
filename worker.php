@@ -4,7 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/storage.php';
 
-file_put_contents('php://stderr', "[LUMINA WORKER] Started (broadcast=" . DEFAULT_BROADCAST_INTERVAL_SEC . "s, nudge=" . DEFAULT_NUDGE_DELAY_SEC . "s)." . PHP_EOL);
+file_put_contents('php://stderr', "[LUMINA WORKER v9] Started (broadcast=" . DEFAULT_BROADCAST_INTERVAL_SEC . "s, nudge=" . DEFAULT_NUDGE_DELAY_SEC . "s)." . PHP_EOL);
 
 while (true) {
     @file_put_contents('/tmp/worker_hb.txt', (string)time());
@@ -36,11 +36,14 @@ while (true) {
             }
         }
 
-        // 2. Мягкий авто-дожим тех, кто открыл магазин и ушёл без заказа (через 2–3 часа)
+        // 2. Мягкий авто-дожим тех, кто открыл магазин и ушёл без заказа
         processShopNudges();
+
+        // 3. Напоминания о продлении подписки «Тех. поддержка форума 24/7»
+        processSubscriptionReminders();
     } catch (Throwable $e) {
         file_put_contents('php://stderr', "[LUMINA WORKER ERR] " . $e->getMessage() . PHP_EOL);
     }
 
-    sleep(15);
+    sleep(10);
 }

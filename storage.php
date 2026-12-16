@@ -26,20 +26,22 @@ function getDefaultDbState(): array {
     }
 
     return [
-        // Магазин и заказы
+        // Магазин, заказы и подписки 24/7
         'order_chat_peer_id'     => ORDER_CHAT_PEER_ID,
         'next_order_id'          => 1,
         'sessions'               => [],
         'orders'                 => [],
+        'subscriptions'          => [], // user_id => ['user_id', 'user_name', 'plan', 'price_rub', 'started_at', 'expires_at', 'reminded']
+        'payment_details'        => DEFAULT_PAYMENT_DETAILS,
 
         // Партнёрская программа (?ref=) для медиа
-        'partners'               => [], // code => ['code', 'owner_vk_id', 'owner_name', 'reward_rub', 'clicks', 'orders_total', 'orders_done', 'balance_rub', 'free_points', 'created_at']
-        'user_refs'              => [], // vk_id => ['code', 'bound_at', 'source']
+        'partners'               => [],
+        'user_refs'              => [],
 
         // Мягкий авто-дожим брошенных просмотров магазина
         'nudge_enabled'          => true,
         'nudge_delay_sec'        => DEFAULT_NUDGE_DELAY_SEC,
-        'shop_funnels'           => [], // vk_id => ['opened_at', 'last_activity_at', 'last_service_title', 'ordered', 'nudged']
+        'shop_funnels'           => [],
 
         // Авторассылка по очереди (0 = услуги, 1 = набор медиа) каждые 30 мин
         'broadcast_enabled'      => true,
@@ -135,13 +137,94 @@ function clearUserSession(int $vkId): void {
     });
 }
 
+/**
+ * Поиск последней незакрытой заявки клиента (для авто-пересылки его ответов в беседу персонала)
+ */
+function findLatestActiveOrderForUser(int $userId, ?array $db = null): ?array {
+    $db = $db ?? loadDb();
+    $latest = null;
+    foreach (($db['orders'] ?? []) as $o) {
+        if (!is_array($o)) continue;
+        if ((int)($o['user_id'] ?? 0) !== $userId) continue;
+        if (!in_array((string)($o['status'] ?? ''), ['new', 'in_progress'], true)) continue;
+        if ($latest === null || (int)$o['id'] > (int)$latest['id']) {
+            $latest = $o;
+        }
+    }
+    return $latest;
+}
+
+// ==========================================================
+// ЕЖЕМЕСЯЧНАЯ ПОДПИСКА «ТЕХ. ПОДДЕРЖКА ФОРУМА 24/7»
+// ==========================================================
+
+function activateSupportSubscription(int $userId, string $userName, int $days = 30, int $priceRub = 290): array {
+    $sub = null;
+    updateDb(function (array &$db) use ($userId, $userName, $days, $priceRub, &$sub): void {
+        $k = (string)$userId;
+        $now = time();
+        $cur = $db['subscriptions'][$k] ?? null;
+        $baseTs = (is_array($cur) && (int)($cur['expires_at'] ?? 0) > $now) ? (int)$cur['expires_at'] : $now;
+
+        $sub = [
+            'user_id'    => $userId,
+            'user_name'  => $userName,
+            'plan'       => 'Тех. поддержка форума 24/7',
+            'price_rub'  => $priceRub,
+            'started_at' => is_array($cur) ? (int)($cur['started_at'] ?? $now) : $now,
+            'expires_at' => $baseTs + ($days * 86400),
+            'reminded'   => false,
+        ];
+        $db['subscriptions'][$k] = $sub;
+    });
+    return $sub ?? [];
+}
+
+function processSubscriptionReminders(): void {
+    $state = loadDb();
+    $subs = $state['subscriptions'] ?? [];
+    if (empty($subs)) return;
+    if (isQuietHoursNow((string)($state['quiet_hours'] ?? ''))) return;
+
+    $now = time();
+    $toRemind = [];
+    foreach ($subs as $k => $sub) {
+        if (!is_array($sub) || !empty($sub['reminded'])) continue;
+        $exp = (int)($sub['expires_at'] ?? 0);
+        // Напоминаем за 3 дня (259200 сек) до окончания 30-дневного периода
+        if ($exp > $now && ($exp - $now) <= 259200) {
+            $toRemind[$k] = $sub;
+        }
+    }
+
+    if (empty($toRemind)) return;
+
+    foreach ($toRemind as $k => $sub) {
+        $uid = (int)($sub['user_id'] ?? $k);
+        $expStr = date('d.m.Y', (int)$sub['expires_at']);
+        $kb = makeInlineKeyboard([
+            [['label' => '🛡 Продлить подписку 24/7', 'payload' => ['act' => 'order_start', 'key' => 'support_sub'], 'color' => 'positive']],
+        ]);
+        sendNewMessage(
+            $uid,
+            "🛡 Напоминание о подписке «Тех. поддержка форума 24/7»\n\n"
+            . "Срок действия вашего тарифа сопровождения подходит к концу ({$expStr}).\n"
+            . "Чтобы резервные копии, установка плагинов и помощь 24/7 продолжались без пауз, продлите подписку в 1 клик 👇",
+            $kb
+        );
+        updateDb(function (array &$db) use ($k): void {
+            if (isset($db['subscriptions'][$k])) {
+                $db['subscriptions'][$k]['reminded'] = true;
+            }
+        });
+        usleep(120000);
+    }
+}
+
 // ==========================================================
 // ПАРТНЁРСКАЯ ПРОГРАММА (?ref=) ДЛЯ МЕДИА
 // ==========================================================
 
-/**
- * Фиксирует переход пользователя по реф-ссылке https://vk.me/club...?ref=CODE
- */
 function bindUserReferralCode(int $userId, string $rawRef, string $refSource = ''): ?string {
     $code = sanitizeRefCode($rawRef);
     if ($userId <= 0 || $code === '' || $code === 'media_post') {
@@ -151,13 +234,11 @@ function bindUserReferralCode(int $userId, string $rawRef, string $refSource = '
     $boundCode = null;
     updateDb(function (array &$db) use ($userId, $code, $refSource, &$boundCode): void {
         $uKey = (string)$userId;
-        // Не перезаписываем уже закреплённого за клиентом партнёра
         if (!empty($db['user_refs'][$uKey]['code'])) {
             $boundCode = (string)$db['user_refs'][$uKey]['code'];
             return;
         }
 
-        // Не позволяем пользователю закрепить самого себя за своим же кодом
         if (!empty($db['partners'][$code]) && (int)($db['partners'][$code]['owner_vk_id'] ?? 0) === $userId) {
             return;
         }
@@ -207,9 +288,6 @@ function findPartnerByVkId(int $vkId, ?array $db = null): ?array {
     return null;
 }
 
-/**
- * Начисляет награду медиа-партнёру после успешного закрытия заказа
- */
 function rewardPartnerForCompletedOrder(string $partnerCode, array $order): ?array {
     $code = sanitizeRefCode($partnerCode);
     if ($code === '') return null;
@@ -267,33 +345,37 @@ function rewardPartnerForCompletedOrder(string $partnerCode, array $order): ?arr
 }
 
 // ==========================================================
-// МЯГКИЙ АВТО-ДОЖИМ (БРОШЕННЫЕ ПРОСМОТРЫ МАГАЗИНА)
+// ИСПРАВЛЕННЫЙ МЯГКИЙ АВТО-ДОЖИМ (БРОШЕННЫЕ ПРОСМОТРЫ МАГАЗИНА)
 // ==========================================================
 
-function recordShopVisit(int $userId, string $serviceTitle = ''): void {
+/**
+ * Фиксирует заход пользователя в магазин / просмотр услуги.
+ * При новом открытии витрины сбрасывает nudged=false и ordered=false,
+ * чтобы повторный визит (в том числе при тесте!) корректно ставился в очередь дожима.
+ */
+function recordShopVisit(int $userId, string $serviceTitle = '', bool $resetCycle = false): void {
     if ($userId <= 0 || $userId > 2000000000) return;
 
-    updateDb(function (array &$db) use ($userId, $serviceTitle): void {
+    updateDb(function (array &$db) use ($userId, $serviceTitle, $resetCycle): void {
         $k = (string)$userId;
         $now = time();
         $cur = $db['shop_funnels'][$k] ?? null;
 
-        // Если прошлый визит был больше 24 часов назад и заказ не оставлен — открываем новую сессию воронки
-        if (!is_array($cur) || (($now - (int)($cur['last_activity_at'] ?? 0)) > 86400 && !empty($cur['nudged']))) {
+        if (!is_array($cur) || $resetCycle) {
             $db['shop_funnels'][$k] = [
                 'user_id'            => $userId,
                 'opened_at'          => $now,
                 'last_activity_at'   => $now,
-                'last_service_title' => $serviceTitle,
+                'last_service_title' => $serviceTitle !== '' ? $serviceTitle : (is_array($cur) ? (string)($cur['last_service_title'] ?? '') : ''),
                 'ordered'            => false,
                 'nudged'             => false,
             ];
             return;
         }
 
-        // Если пользователь уже оформил заказ недавно — не запускаем новый дожим сразу
-        if (!empty($cur['ordered']) && ($now - (int)($cur['last_activity_at'] ?? 0)) < 43200) {
-            return;
+        // Если дожим уже был отправлен ранее, а пользователь вернулся в магазин — запускаем новый цикл
+        if (!empty($cur['nudged'])) {
+            $db['shop_funnels'][$k]['nudged'] = false;
         }
 
         $db['shop_funnels'][$k]['last_activity_at'] = $now;
@@ -345,7 +427,7 @@ function processShopNudges(): int {
         return 0;
     }
 
-    $delay = max(300, (int)($state['nudge_delay_sec'] ?? DEFAULT_NUDGE_DELAY_SEC));
+    $delay = max(60, (int)($state['nudge_delay_sec'] ?? DEFAULT_NUDGE_DELAY_SEC));
     $now   = time();
     $due   = [];
 
@@ -353,8 +435,8 @@ function processShopNudges(): int {
         if (!is_array($f)) continue;
         if (!empty($f['ordered']) || !empty($f['nudged'])) continue;
         $lastAct = (int)($f['last_activity_at'] ?? 0);
-        // Окно отправки: от 2.5 часов до 24 часов после просмотра
-        if ($lastAct > 0 && ($now - $lastAct) >= $delay && ($now - $lastAct) <= 86400) {
+        // Отправляем, если прошло >= delay секунд (и не старше 48 часов)
+        if ($lastAct > 0 && ($now - $lastAct) >= $delay && ($now - $lastAct) <= 172800) {
             $due[$uKey] = $f;
         }
     }
@@ -368,7 +450,7 @@ function processShopNudges(): int {
 
     foreach ($due as $uKey => $f) {
         $uid = (int)($f['user_id'] ?? $uKey);
-        if ($uid <= 0 || isOwner($uid)) {
+        if ($uid <= 0 || $uid > 2000000000) {
             $processedKeys[] = $uKey;
             continue;
         }
@@ -377,6 +459,9 @@ function processShopNudges(): int {
         $raw = $res['raw'] ?? [];
         if (empty($raw['error'])) {
             $sentCount++;
+            file_put_contents('php://stderr', "[NUDGE OK] Sent follow-up to uid={$uid} (service=\"{$lastSrv}\")" . PHP_EOL);
+        } else {
+            file_put_contents('php://stderr', "[NUDGE ERR] uid={$uid} code=" . ($raw['error']['error_code'] ?? 0) . " msg=" . ($raw['error']['error_msg'] ?? '') . PHP_EOL);
         }
         $processedKeys[] = $uKey;
         usleep(120000);
@@ -392,9 +477,6 @@ function processShopNudges(): int {
         $db['stats']['nudges_sent'] = (int)($db['stats']['nudges_sent'] ?? 0) + $sentCount;
     });
 
-    if ($sentCount > 0) {
-        file_put_contents('php://stderr', "[NUDGE] Sent {$sentCount} gentle follow-ups." . PHP_EOL);
-    }
     return $sentCount;
 }
 
